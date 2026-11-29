@@ -354,6 +354,46 @@ def _normalize_request(request: Mapping[str, Any]) -> dict[str, Any]:
     normalized["source_route"] = _normalize_source_route(
         request, source_lon, source_lat, source_depth
     )
+    raw_routes = request.get("source_routes", request.get("sourceRoutes"))
+    normalized["source_routes"] = []
+    if isinstance(raw_routes, list) and raw_routes:
+        for route_index, raw in enumerate(raw_routes):
+            if not isinstance(raw, Mapping):
+                raise SignalTransmissionError(f"第 {route_index + 1} 条发射航线格式无效。")
+            points = raw.get("points", raw.get("source_route"))
+            route = _normalize_source_route(
+                {"source_route": points}, source_lon, source_lat, source_depth
+            )
+            normalized["source_routes"].append({
+                "id": str(raw.get("id") or f"route-{route_index + 1}"),
+                "transmit_time": str(raw.get("transmit_time", raw.get("transmitTime", "")) or ""),
+                "points": route,
+            })
+    if not normalized["source_routes"]:
+        normalized["source_routes"] = [{
+            "id": "route-1", "transmit_time": str(request.get("time") or ""),
+            "points": normalized["source_route"],
+        }]
+    raw_receivers = request.get("receivers")
+    normalized["receivers"] = []
+    if isinstance(raw_receivers, list) and raw_receivers:
+        for receiver_index, raw in enumerate(raw_receivers):
+            if not isinstance(raw, Mapping):
+                raise SignalTransmissionError(f"第 {receiver_index + 1} 个接收器格式无效。")
+            lon = _number(raw, ("lon", "longitude"), math.nan, f"接收器 {receiver_index + 1} 经度", minimum=-180, maximum=180)
+            lat = _number(raw, ("lat", "latitude"), math.nan, f"接收器 {receiver_index + 1} 纬度", minimum=-90, maximum=90)
+            depth = _number(raw, ("depth_m", "depthM", "depth"), normalized["receiver_depth_m"], f"接收器 {receiver_index + 1} 深度", minimum=0.01)
+            if depth >= normalized["water_depth_m"]:
+                raise SignalTransmissionError(f"接收器 {receiver_index + 1} 深度必须小于水深。")
+            normalized["receivers"].append({
+                "id": str(raw.get("id") or f"receiver-{receiver_index + 1}"),
+                "lon": lon, "lat": lat, "depth_m": depth,
+            })
+    if not normalized["receivers"]:
+        normalized["receivers"] = [{
+            "id": "primary", "lon": receiver_lon, "lat": receiver_lat,
+            "depth_m": normalized["receiver_depth_m"],
+        }]
     for index, point in enumerate(normalized["source_route"]):
         if point["depth_m"] >= normalized["water_depth_m"]:
             raise SignalTransmissionError(f"航迹站位 {index + 1} 的发射深度必须小于水深。")

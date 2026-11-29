@@ -111,7 +111,8 @@ def _reload_config_if_changed():
 
 
 def _project_path(value):
-    path = os.path.expanduser(str(value))
+    # 允许 JOBS_DIR 等配置使用 %LOCALAPPDATA% / $TEMP 这类跨电脑变量。
+    path = os.path.expandvars(os.path.expanduser(str(value)))
     if os.path.isabs(path):
         return path
     primary = os.path.abspath(os.path.join(PROJECT, path))
@@ -121,8 +122,66 @@ def _project_path(value):
     return fallback if os.path.exists(fallback) else primary
 
 
-JOBS_DIR = _project_path(CONFIG["JOBS_DIR"])
-os.makedirs(JOBS_DIR, exist_ok=True)
+def _probe_jobs_dir(jobs_dir):
+    """执行与声场任务相同的目录创建和文件写入检查。"""
+    probe_dir = os.path.join(jobs_dir, f".write_probe_{os.getpid()}_{uuid.uuid4().hex[:8]}")
+    probe_file = os.path.join(probe_dir, "probe.txt")
+    try:
+        os.makedirs(jobs_dir, exist_ok=True)
+        os.makedirs(probe_dir)
+        with open(probe_file, "w", encoding="utf-8") as stream:
+            stream.write("ok")
+    finally:
+        try:
+            if os.path.isfile(probe_file):
+                os.remove(probe_file)
+            if os.path.isdir(probe_dir):
+                os.rmdir(probe_dir)
+        except OSError:
+            logging.getLogger(__name__).warning("任务目录写入探测文件清理失败：%s", probe_dir)
+
+
+def _prepare_jobs_dir(value):
+    """选择当前后端进程真正可写的任务目录。
+
+    优先使用配置值；仓库目录受 Windows ACL、安装目录或安全软件限制时，自动
+    切换到当前用户的 LocalAppData。这样新工作区和刷新后新选的航迹点都走同一
+    个可写目录，而不是在第一次计算时才返回 ``WinError 5``。
+    """
+    configured_dir = _project_path(value)
+    candidates = [configured_dir]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(os.path.join(local_app_data, "Acoustic-Backend", "jobs"))
+    user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    if user_profile:
+        candidates.append(os.path.join(user_profile, ".acoustic-backend", "jobs"))
+
+    errors = []
+    checked = set()
+    for candidate in candidates:
+        jobs_dir = os.path.abspath(candidate)
+        key = os.path.normcase(jobs_dir)
+        if key in checked:
+            continue
+        checked.add(key)
+        try:
+            _probe_jobs_dir(jobs_dir)
+        except OSError as exc:
+            errors.append(f"{jobs_dir}: {exc}")
+            continue
+        if jobs_dir != os.path.abspath(configured_dir):
+            logging.getLogger(__name__).warning(
+                "配置的任务目录不可写，已自动改用当前用户目录：%s", jobs_dir
+            )
+        return jobs_dir
+
+    raise RuntimeError(
+        "没有可写的任务目录。已检查：" + "；".join(errors)
+    )
+
+
+JOBS_DIR = _prepare_jobs_dir(CONFIG["JOBS_DIR"])
 _JSON_LOCKS = {}
 _JSON_LOCKS_GUARD = threading.Lock()
 _ICE_FIELDS_CACHE = {}

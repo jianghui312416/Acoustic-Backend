@@ -105,6 +105,22 @@ class StreamingMonitorNormalizer:
         return np.tanh(values * gain_curve)
 
 
+class TimedWaypointChannel:
+    """A route channel placed on the shared simulation timeline."""
+
+    def __init__(self, snapshots, offset_s=0.0):
+        self.channel = WaypointChannel(snapshots)
+        self.offset_s = float(offset_s)
+        self.tracks = self.channel.tracks
+
+    def receive(self, receiver_times, source):
+        offset = self.offset_s
+        return self.channel.receive(
+            np.asarray(receiver_times, dtype=float) - offset,
+            lambda emission_time: source(np.asarray(emission_time) + offset),
+        )
+
+
 def _calculate_waypoint(index, point, config, jobs_dir, core, output):
     """Calculate and persist one independent Bellhop/analytic snapshot."""
     from .. import signal_transmission_service as s
@@ -220,24 +236,33 @@ def run(request, jobs_dir, core, progress, cancelled):
     from .. import signal_transmission_service as s
     config = s._normalize_request(request)
     fs = config['sample_rate']
-    route_points = config['source_route']
-    spacing = s._number(request, ('waypoint_spacing_m',), 50, 'Waypoint间距', minimum=1, maximum=1000)
+    spacing = s._number(request, ('waypoint_spacing_m',), 1852, 'Waypoint间距', minimum=1, maximum=18520)
     speed = s._number(request, ('vessel_speed_kn',), 4, '航速', minimum=.1, maximum=60)
-    fixed_source = len(route_points) == 1
-    if not fixed_source:
-        points = build_waypoints(route_points, speed, spacing)
-        calculation_points = points
-        public_points = points
-    else:
-        start_point = {**route_points[0], 'emission_time_s': 0}
-        points = [start_point,
-                  {**start_point, 'emission_time_s': config['duration_s']}]
-        # A fixed source needs two time knots for channel interpolation, but
-        # both knots share one physical location and one propagation result.
-        calculation_points = points[:1]
-        public_points = points[:1]
-    if len(points) > 1000 or points[-1]['emission_time_s'] > 7200:
-        raise ValueError('航迹超过1000个Waypoint或2小时，请缩短航迹。')
+    route_specs = config['source_routes']
+    receiver_specs = config['receivers']
+    parsed_times = [s._parse_utc_time(route.get('transmit_time')) for route in route_specs]
+    valid_times = [value for value in parsed_times if value is not None]
+    time_origin = min(valid_times) if valid_times else None
+    route_sets = []
+    for route_index, route in enumerate(route_specs):
+        route_points = route['points']
+        fixed = len(route_points) == 1
+        if fixed:
+            start = {**route_points[0], 'emission_time_s': 0.0}
+            points = [start, {**start, 'emission_time_s': config['duration_s']}]
+            calculation_points = points[:1]
+            public_points = points[:1]
+        else:
+            points = build_waypoints(route_points, speed, spacing)
+            calculation_points = points
+            public_points = points
+        offset = 0.0
+        if time_origin is not None and parsed_times[route_index] is not None:
+            offset = max(0.0, (parsed_times[route_index] - time_origin).total_seconds())
+        route_sets.append(dict(
+            id=route['id'], points=points, calculation_points=calculation_points,
+            public_points=public_points, fixed=fixed, offset_s=offset,
+        ))
     job_id = secrets.token_hex(6)
     output = Path(jobs_dir)/job_id/'continuous'
     output.mkdir(parents=True, exist_ok=True)
@@ -248,27 +273,59 @@ def run(request, jobs_dir, core, progress, cancelled):
         )
     except (TypeError, ValueError):
         pass
-    progress(
-        'waypoint', 0,
-        f'开始计算{len(calculation_points)}个Waypoint（最多{min(WAYPOINT_WORKER_COUNT, len(calculation_points))}路并发）',
-    )
-    snapshots = _calculate_waypoints(
-        calculation_points, config, jobs_dir, core, output, progress, cancelled
-    )
-    if snapshots is None or cancelled.is_set():
-        return
-    if fixed_source:
-        snapshots = [snapshots[0], {
-            **snapshots[0],
-            'emission_time_s': config['duration_s'],
-        }]
-    progress('waypoint_match', 52, 'Waypoint全部完成，正在统一匹配相邻传播路径')
-    channel = WaypointChannel(snapshots)
-    end = points[-1]['emission_time_s']
-    tail = max((float(a['delay_s']) for w in snapshots for a in w['arrivals']), default=0)
-    (output/'paths.json').write_text(json.dumps(channel.tracks, ensure_ascii=False), encoding='utf-8')
-    config['source_route'] = points
+    total_station_sets = len(receiver_specs) * len(route_sets)
+    completed_station_sets = 0
+    receiver_channels = []
+    all_snapshots = []
+    path_manifest = {}
+    for receiver_index, receiver in enumerate(receiver_specs):
+        receiver_config = {
+            **config,
+            'receiver_lon': receiver['lon'], 'receiver_lat': receiver['lat'],
+            'receiver_depth_m': receiver['depth_m'],
+        }
+        channels = []
+        for route_index, route_set in enumerate(route_sets):
+            combo_output = output / f"receiver_{receiver_index + 1}" / f"route_{route_index + 1}"
+            combo_output.mkdir(parents=True, exist_ok=True)
+            receiver_config['source_route'] = route_set['points']
+            progress('waypoint', round(50 * completed_station_sets / max(1, total_station_sets)),
+                     f"计算接收器 {receiver_index + 1}/{len(receiver_specs)} · 航线 {route_index + 1}/{len(route_sets)}")
+            snapshots = _calculate_waypoints(
+                route_set['calculation_points'], receiver_config, jobs_dir, core,
+                combo_output, lambda *_: None, cancelled,
+            )
+            if snapshots is None or cancelled.is_set():
+                return
+            if route_set['fixed']:
+                snapshots = [snapshots[0], {
+                    **snapshots[0], 'emission_time_s': config['duration_s'],
+                }]
+            timed_channel = TimedWaypointChannel(snapshots, route_set['offset_s'])
+            channels.append(timed_channel)
+            all_snapshots.extend(snapshots)
+            path_manifest[f"{receiver['id']}:{route_set['id']}"] = timed_channel.tracks
+            completed_station_sets += 1
+        receiver_channels.append(channels)
+    progress('waypoint_match', 52, '全部接收器与航线Waypoint完成，正在匹配并插值传播路径')
+    end = max(route['offset_s'] + route['points'][-1]['emission_time_s'] for route in route_sets)
+    tail = max((float(a['delay_s']) for w in all_snapshots for a in w['arrivals']), default=0)
+    (output/'paths.json').write_text(json.dumps(path_manifest, ensure_ascii=False), encoding='utf-8')
+    config['source_route'] = route_sets[0]['points']
     s._resolve_wenz_noise_spectra(config, core, progress)
+    receiver_noise_spectra = []
+    for receiver_index, receiver in enumerate(receiver_specs):
+        if receiver_index == 0:
+            receiver_noise_spectra.append(config.get('receiver_noise_spectrum'))
+            continue
+        noise_config = {
+            **config,
+            'receiver_lon': receiver['lon'], 'receiver_lat': receiver['lat'],
+            'receiver_depth_m': receiver['depth_m'],
+            'source_route': route_sets[0]['points'],
+        }
+        s._resolve_wenz_noise_spectra(noise_config, core, None)
+        receiver_noise_spectra.append(noise_config.get('receiver_noise_spectrum'))
     # Persistent FIR states prevent block resets. This is a causal finite-length
     # approximation to the configured frequency responses, with explicit latency.
     taps_count = 1025
@@ -280,16 +337,17 @@ def run(request, jobs_dir, core, progress, cancelled):
             db = np.full(frequency.shape, config['noise_level_db'])
         response = np.sqrt(fs/2 * 1e-12 * 10**(db/10))
         return StreamingFilter(firwin2(taps_count, frequency, response, fs=fs))
-    receiver_noise = noise_filter(config.get('receiver_noise_spectrum'))
-    source_noise_coefficients = [noise_filter(p.get('noise_spectrum')).b for p in points]
+    receiver_noise = [noise_filter(spectrum) for spectrum in receiver_noise_spectra]
+    source_points = route_sets[0]['points']
+    source_noise_coefficients = [noise_filter(p.get('noise_spectrum')).b for p in source_points]
     source_white_history = np.zeros(taps_count-1)
-    rng_rx = np.random.default_rng(config['random_seed'])
+    rng_rx = [np.random.default_rng(config['random_seed'] + index * 1009) for index in range(len(receiver_specs))]
     rng_tx = np.random.default_rng(config['random_seed']+1)
     sensitivity = s._hydrophone_sensitivity_response_db(frequency, config)
     response = np.where(np.isfinite(sensitivity), 1e6*10**(sensitivity/20)*10**(config['preamp_gain_db']/20), 0)
-    hydrophone = StreamingFilter(firwin2(taps_count, frequency, response, fs=fs))
+    hydrophones = [StreamingFilter(firwin2(taps_count, frequency, response, fs=fs)) for _ in receiver_specs]
     inverse = np.divide(1., response, out=np.zeros_like(response), where=response > 0)
-    calibration = StreamingFilter(firwin2(taps_count, frequency, inverse, fs=fs))
+    calibrations = [StreamingFilter(firwin2(taps_count, frequency, inverse, fs=fs)) for _ in receiver_specs]
     frequencies = np.asarray(config['frequencies_hz'])
     levels = config.get('source_band_levels_db')
     weights = np.ones(len(frequencies)) if levels is None else 10**((np.asarray(levels)-max(levels))/20)
@@ -298,75 +356,108 @@ def run(request, jobs_dir, core, progress, cancelled):
         values = np.zeros(times.shape, complex)
         for f, amplitude in zip(frequencies, peaks):
             values += -1j*amplitude*np.exp(2j*np.pi*f*times)
-        return values * ((times >= 0) & (times <= end))
+        active_routes = np.zeros(times.shape, float)
+        for route in route_sets:
+            route_start = route['offset_s']
+            route_end = route_start + route['points'][-1]['emission_time_s']
+            active_routes += ((times >= route_start) & (times <= route_end))
+        return values * active_routes
     if config['signal_type'] != 'CW':
         raise ValueError('连续Waypoint链路当前仅支持CW/多频信号。')
     block_size = min(fs*2, s.MAX_SAMPLE_COUNT)
     count = math.ceil((end+tail+2*(taps_count-1)/fs)*fs)
     manifest = dict(job_id=job_id, request_id=config['request_id'], duration_s=count/fs,
-                    waypoints=[{k: v for k, v in p.items() if k != 'noise_spectrum'} for p in public_points],
+                    waypoints=[{k: v for k, v in p.items() if k != 'noise_spectrum'} for p in route_sets[0]['public_points']],
+                    routes=[dict(id=route['id'], offset_s=route['offset_s'], waypoints=[
+                        {k: v for k, v in point.items() if k != 'noise_spectrum'}
+                        for point in route['public_points']]) for route in route_sets],
+                    receivers=receiver_specs,
                     spacing_m=spacing, filter_latency_s=(taps_count-1)/fs,
-                    path_count=len(channel.tracks), blocks=[],
-                    waypoint_worker_count=min(WAYPOINT_WORKER_COUNT, len(calculation_points)),
-                    fixed_source=fixed_source)
+                    path_count=sum(len(channel.tracks) for channels in receiver_channels for channel in channels), blocks=[],
+                    waypoint_worker_count=WAYPOINT_WORKER_COUNT,
+                    fixed_source=all(route['fixed'] for route in route_sets))
     manifest.update(channel_model='emission-time matched paths with local PCHIP',
                     reference_frequency_hz=float(np.mean(frequencies)),
                     gain_model='single-frequency Bellhop gain applied to transmitted band',
                     delay_gate_s=0.1, angle_gate_deg=20., fir_taps=taps_count,
                     sample_rate=fs, source_duration_s=end,
-                    config={k: v for k, v in config.items() if k not in ('source_route', 'receiver_noise_spectrum')})
+                    config={k: v for k, v in config.items() if k not in ('source_route', 'source_routes', 'receiver_noise_spectrum')})
     source_wav = IncrementalWavWriter(output/'source.wav', fs)
-    receiver_wav = IncrementalWavWriter(output/'receiver.wav', fs)
-    receiver_monitor = StreamingMonitorNormalizer()
+    receiver_wavs = [
+        IncrementalWavWriter(output/('receiver.wav' if index == 0 else f"receiver_{index + 1}.wav"), fs)
+        for index in range(len(receiver_specs))
+    ]
+    receiver_monitors = [StreamingMonitorNormalizer() for _ in receiver_specs]
+
+    def spectrum_payload(values, start_sample):
+        spec = s._spectrogram_payload(values*1e6, fs, 'dB re 1 µPa²/Hz')
+        spec['time_s'] = [value + start_sample/fs for value in spec['time_s']]
+        spec['continuous'] = True
+        keep = np.linspace(0, len(spec['time_s'])-1, min(32, len(spec['time_s'])), dtype=int)
+        spec['time_s'] = [spec['time_s'][index] for index in keep]
+        spec['psd_db'] = [[row[index] for index in keep] for row in spec['psd_db']]
+        spec.pop('dbfs_per_hz', None)
+        return spec
+
     try:
         for start in range(0, count, block_size):
             if cancelled.is_set():
                 return
             t = np.arange(start, min(count, start+block_size))/fs
             tx = source(t).real
-            rx = channel.receive(t, source).real
             if config['noise_enabled']:
-                rx += receiver_noise(rng_rx.normal(size=len(t)))
                 white = np.r_[source_white_history, rng_tx.normal(size=len(t))]
                 source_white_history = white[-(taps_count-1):].copy()
-                knots = np.asarray([p['emission_time_s'] for p in points])
+                knots = np.asarray([p['emission_time_s'] for p in source_points])
                 left = np.clip(np.searchsorted(knots, t, side='right')-1, 0, len(knots)-2)
                 fraction = np.clip((t-knots[left])/(knots[left+1]-knots[left]), 0, 1)
                 for i in np.unique(np.r_[left, left+1]):
                     shaped = fftconvolve(white, source_noise_coefficients[i], mode='valid')
                     weight = np.where(left == i, 1-fraction, 0) + np.where(left+1 == i, fraction, 0)
                     tx += weight*shaped
-            voltage = hydrophone(rx)
             scale = config['adc_full_scale_v']
             max_code = (1 << (config['adc_bits']-1))-1
-            codes = np.rint(np.clip(voltage/scale, -1, 1)*max_code).astype(np.int64)
-            pressure = calibration(codes/max_code*scale)
             source_wav.write(tx/max(float(np.sum(peaks)), 1e-30))
-            receiver_wav.write(receiver_monitor(codes/max_code))
             filename = f'block_{start:012d}.npz'
-            np.savez(output/filename, source_pressure_pa=tx, received_pressure_pa=rx,
-                     adc_codes=codes, adc_calibrated_pressure_pa=pressure, sample_start=start, sample_rate=fs)
-            spectra = {}
-            for name, values in [('source_pressure', tx), ('adc_calibrated_pressure', pressure)]:
-                spec = s._spectrogram_payload(values*1e6, fs, 'dB re 1 µPa²/Hz')
-                spec['time_s'] = [v+start/fs for v in spec['time_s']]
-                spec['continuous'] = True
-                keep = np.linspace(0, len(spec['time_s'])-1, min(32, len(spec['time_s'])), dtype=int)
-                spec['time_s'] = [spec['time_s'][i] for i in keep]
-                spec['psd_db'] = [[row[i] for i in keep] for row in spec['psd_db']]
-                del spec['dbfs_per_hz']
-                spectra[name] = spec
+            receiver_results = []
+            stored = {'source_pressure_pa': tx, 'sample_start': start, 'sample_rate': fs}
+            for receiver_index, receiver in enumerate(receiver_specs):
+                rx = sum((channel.receive(t, source) for channel in receiver_channels[receiver_index]),
+                         np.zeros(t.shape, complex)).real
+                if config['noise_enabled']:
+                    rx += receiver_noise[receiver_index](rng_rx[receiver_index].normal(size=len(t)))
+                voltage = hydrophones[receiver_index](rx)
+                codes = np.rint(np.clip(voltage/scale, -1, 1)*max_code).astype(np.int64)
+                pressure = calibrations[receiver_index](codes/max_code*scale)
+                receiver_wavs[receiver_index].write(receiver_monitors[receiver_index](codes/max_code))
+                stored[f'received_pressure_pa_{receiver_index + 1}'] = rx
+                stored[f'adc_codes_{receiver_index + 1}'] = codes
+                stored[f'adc_calibrated_pressure_pa_{receiver_index + 1}'] = pressure
+                receiver_results.append({
+                    'receiver_id': receiver['id'], 'receiver': receiver,
+                    'waveforms': {'adc_calibrated_pressure_pa': s._decimate_waveform(t, pressure)},
+                    'spectrograms': {'adc_calibrated_pressure': spectrum_payload(pressure, start)},
+                    'metrics': {'adc_peak_code': int(np.max(np.abs(codes))),
+                                'adc_clipping_percent': float(np.mean(np.abs(voltage) > scale)*100)},
+                    'files': {'receiver_monitor_wav': f"/file/{job_id}/continuous/{'receiver.wav' if receiver_index == 0 else f'receiver_{receiver_index + 1}.wav'}?v={start+len(t)}"},
+                })
+                receiver_results[-1]['waveforms']['adc_calibrated_pressure_pa']['continuous'] = True
+            np.savez(output/filename, **stored)
+            source_spectrogram = spectrum_payload(tx, start)
+            primary = receiver_results[0]
             result = dict(type='chunk', continuous=True, request_id=config['request_id'], job_id=job_id,
                           sample_start=start, sample_end=start+len(t), available_until_s=(start+len(t))/fs,
-                          duration_s=count/fs, source_duration_s=end, fixed_source=fixed_source,
-                          config={k: v for k, v in config.items() if k not in ('source_route', 'receiver_noise_spectrum')},
+                          duration_s=count/fs, source_duration_s=end,
+                          fixed_source=all(route['fixed'] for route in route_sets),
+                          config={k: v for k, v in config.items() if k not in ('source_route', 'source_routes', 'receiver_noise_spectrum')},
                           waveforms={'source_pressure_pa': s._decimate_waveform(t, tx),
-                                     'adc_calibrated_pressure_pa': s._decimate_waveform(t, pressure)},
-                          spectrograms=spectra, metrics={'adc_peak_code': int(np.max(np.abs(codes))),
-                          'adc_clipping_percent': float(np.mean(np.abs(voltage)>scale)*100)},
+                                     'adc_calibrated_pressure_pa': primary['waveforms']['adc_calibrated_pressure_pa']},
+                          spectrograms={'source_pressure': source_spectrogram,
+                                        'adc_calibrated_pressure': primary['spectrograms']['adc_calibrated_pressure']},
+                          metrics=primary['metrics'], receiver_results=receiver_results,
                           waypoints=manifest['waypoints'],
                           files={'source_monitor_wav': f'/file/{job_id}/continuous/source.wav?v={start+len(t)}',
-                                 'receiver_monitor_wav': f'/file/{job_id}/continuous/receiver.wav?v={start+len(t)}'})
+                                 'receiver_monitor_wav': primary['files']['receiver_monitor_wav']})
             for waveform in result['waveforms'].values():
                 waveform['continuous'] = True
             manifest['blocks'].append(filename)
@@ -375,7 +466,11 @@ def run(request, jobs_dir, core, progress, cancelled):
         yield dict(type='stream_complete', request_id=config['request_id'], job_id=job_id,
                    duration_s=count/fs, manifest=f'/file/{job_id}/continuous/manifest.json',
                    files={'source_monitor_wav': f'/file/{job_id}/continuous/source.wav',
-                          'receiver_monitor_wav': f'/file/{job_id}/continuous/receiver.wav'})
+                          'receiver_monitor_wav': f'/file/{job_id}/continuous/receiver.wav'},
+                   receiver_files=[{'receiver_id': receiver['id'],
+                                    'receiver_monitor_wav': f"/file/{job_id}/continuous/{'receiver.wav' if index == 0 else f'receiver_{index + 1}.wav'}"}
+                                   for index, receiver in enumerate(receiver_specs)])
     finally:
         source_wav.close()
-        receiver_wav.close()
+        for receiver_wav in receiver_wavs:
+            receiver_wav.close()
