@@ -3312,6 +3312,7 @@ from backworker.api_endpoints.analyse_forecast_environment_noise import create_r
 from backworker.api_endpoints.analyse_regional_forecast_environment_noise import create_router as _create_regional_forecast_environment_noise_router
 from backworker.api_endpoints.get_regional_ocean_current import create_router as _create_regional_ocean_current_router
 from backworker.api_endpoints.get_seafloor_features import create_router as _create_seafloor_features_router
+from backworker.api_endpoints import local_fields as _local_fields
 
 @app.post("/", summary="当前前端统一门户接口")
 async def _unified_portal_endpoint(request: Request):
@@ -3338,6 +3339,7 @@ app.include_router(_create_forecast_environment_noise_router())
 app.include_router(_create_regional_forecast_environment_noise_router())
 app.include_router(_create_regional_ocean_current_router())
 app.include_router(_create_seafloor_features_router())
+app.include_router(_local_fields.router)
 
 
 # =============================================================================
@@ -5003,6 +5005,9 @@ _FRONTEND_ROUTE_PATHS = {
     "/AnalyseRegionalForecastEnvironmentNoise",
     "/GetRegionalOceanCurrent",
     "/GetSeafloorFeatures",
+    "/api/gebco",
+    "/api/era5/wind",
+    "/api/hycom/current",
     "/jobs",
     "/jobs/{job_id}/visualization",
     "/jobs/{job_id}/restore",

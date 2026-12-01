@@ -364,10 +364,52 @@ def _normalize_request(request: Mapping[str, Any]) -> dict[str, Any]:
             route = _normalize_source_route(
                 {"source_route": points}, source_lon, source_lat, source_depth
             )
+            # 多目标：每条发射航线保留自己的中心频率/声源级，连续链路
+            # 不能再用顶层唯一一组 frequencies_hz 代替所有目标。
+            route_center_hz = _number(
+                raw, ("center_frequency_hz", "centerFrequencyHz"),
+                float(np.mean(normalized["frequencies_hz"])),
+                f"第 {route_index + 1} 条航线中心频率", minimum=1.0,
+            )
+            route_source_level = _number(
+                raw, ("source_level_db", "sourceLevelDb"),
+                float(normalized["source_level_db"]),
+                f"第 {route_index + 1} 条航线声源级",
+            )
+            route_bandwidth_hz = _number(
+                raw, ("bandwidth_hz", "bandwidthHz"),
+                max(1.0, route_center_hz * 0.2),
+                f"第 {route_index + 1} 条航线带宽", minimum=0.0,
+            )
+            route_pulse_width_ms = _number(
+                raw, ("pulse_width_ms", "pulseWidthMs"),
+                float(normalized["pulse_width_ms"]),
+                f"第 {route_index + 1} 条航线脉宽", minimum=0.1,
+            )
+            if raw.get("pulse_repetition_ms", raw.get("pulseRepetitionMs")) is not None:
+                route_repetition_s = _number(
+                    raw, ("pulse_repetition_ms", "pulseRepetitionMs"),
+                    float(normalized["pulse_repetition_s"]) * 1000.0,
+                    f"第 {route_index + 1} 条航线重复周期", minimum=1.0,
+                ) / 1000.0
+            else:
+                route_repetition_s = _number(
+                    raw, ("pulse_repetition_s", "pulseRepetitionS"),
+                    float(normalized["pulse_repetition_s"]),
+                    f"第 {route_index + 1} 条航线重复周期", minimum=0.001,
+                )
             normalized["source_routes"].append({
                 "id": str(raw.get("id") or f"route-{route_index + 1}"),
                 "transmit_time": str(raw.get("transmit_time", raw.get("transmitTime", "")) or ""),
                 "points": route,
+                "frequencies_hz": [route_center_hz],
+                "source_band_levels_db": [route_source_level],
+                "source_level_db": route_source_level,
+                "signal_type": str(raw.get("signal_type", raw.get("signalType", "CW"))).upper(),
+                "bandwidth_hz": route_bandwidth_hz,
+                "pulse_width_ms": route_pulse_width_ms,
+                "pulse_repetition_s": max(route_pulse_width_ms / 1000.0, route_repetition_s),
+                "chirp_direction": str(raw.get("chirp_direction", raw.get("chirpDirection", "up"))).lower(),
             })
     if not normalized["source_routes"]:
         normalized["source_routes"] = [{
@@ -394,6 +436,51 @@ def _normalize_request(request: Mapping[str, Any]) -> dict[str, Any]:
             "id": "primary", "lon": receiver_lon, "lat": receiver_lat,
             "depth_m": normalized["receiver_depth_m"],
         }]
+    # 测量航线：接收端沿航线运动。每个点只携带经纬度/深度；航速缺省由
+    # 顶层 receiver_speed_kn（通常与发射航速一致）决定。
+    raw_receiver_routes = request.get("receiver_routes", request.get("receiverRoutes"))
+    normalized["receiver_routes"] = []
+    if isinstance(raw_receiver_routes, list) and raw_receiver_routes:
+        for route_index, raw in enumerate(raw_receiver_routes):
+            if not isinstance(raw, Mapping):
+                raise SignalTransmissionError(f"第 {route_index + 1} 条测量航线格式无效。")
+            raw_points = raw.get("points", raw.get("route"))
+            points: list[dict[str, Any]] = []
+            for point_index, point in enumerate(raw_points or []):
+                if not isinstance(point, Mapping):
+                    raise SignalTransmissionError(
+                        f"第 {route_index + 1} 条测量航线第 {point_index + 1} 个点格式无效。"
+                    )
+                lon = _number(
+                    point, ("lon", "longitude"), math.nan,
+                    f"测量航线 {route_index + 1} 第 {point_index + 1} 点经度",
+                    minimum=-180, maximum=180,
+                )
+                lat = _number(
+                    point, ("lat", "latitude"), math.nan,
+                    f"测量航线 {route_index + 1} 第 {point_index + 1} 点纬度",
+                    minimum=-90, maximum=90,
+                )
+                depth = _number(
+                    point, ("depth_m", "depthM", "depth"), normalized["receiver_depth_m"],
+                    f"测量航线 {route_index + 1} 第 {point_index + 1} 点深度", minimum=0.01,
+                )
+                if depth >= normalized["water_depth_m"]:
+                    raise SignalTransmissionError(
+                        f"测量航线 {route_index + 1} 第 {point_index + 1} 点深度必须小于水深。"
+                    )
+                points.append({"lon": lon, "lat": lat, "depth_m": depth})
+            if not points:
+                continue
+            normalized["receiver_routes"].append({
+                "id": str(raw.get("id") or f"receiver-route-{route_index + 1}"),
+                "transmit_time": str(raw.get("transmit_time", raw.get("transmitTime", "")) or ""),
+                "points": points,
+                "speed_kn": _number(
+                    raw, ("speed_kn", "speedKn", "receiver_speed_kn"), 0.0,
+                    f"第 {route_index + 1} 条测量航线航速", minimum=0.0, maximum=60.0,
+                ),
+            })
     for index, point in enumerate(normalized["source_route"]):
         if point["depth_m"] >= normalized["water_depth_m"]:
             raise SignalTransmissionError(f"航迹站位 {index + 1} 的发射深度必须小于水深。")

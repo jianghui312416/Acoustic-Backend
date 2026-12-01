@@ -13,18 +13,15 @@ import h5py
 import numpy as np
 
 
-GEBCO_PATH_ENV = "AIS_GEBCO_PATH"
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_GEBCO_PATHS = (
-    PROJECT_ROOT / "HYdata" / "GEBCO_2026_sub_ice.nc",
-    PROJECT_ROOT / "HYdata" / "GEBCO_2026_sub_ice" / "GEBCO_2026_sub_ice.nc",
+    PROJECT_ROOT / "JD" / "HYdata" / "GEBCO_2026_sub_ice.nc"
 )
 
 
 def resolve_gebco_path() -> Path:
     """Resolve the same local GEBCO 2026 file used by the terrain view."""
-    configured = os.environ.get(GEBCO_PATH_ENV, "").strip()
-    candidates = (Path(configured).expanduser(),) if configured else _DEFAULT_GEBCO_PATHS
+    candidates = _DEFAULT_GEBCO_PATHS
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()

@@ -8,5 +8,7 @@ __pycache__/
 bellhop.exe
 ram.exe
 tests/
+!tests/
 tests/*
 !tests/test_workspace_api.py
+!tests/test_grid_waymark.py

@@ -5,12 +5,23 @@ import multiprocessing
 import secrets
 import shutil
 import struct
+from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 from scipy.signal import firwin2, lfilter, fftconvolve
 
+from .grid_waymark import (
+    GRID_WAYMARK_OUTPUT_SPACING_M,
+    MAX_GRID_NODES,
+    bearing_deg as grid_bearing_deg,
+    build_grid_waymark_plan,
+    build_relative_field_plan,
+    distance_m as grid_distance_m,
+    interpolate_grid_waymarks,
+    interpolate_relative_field_waymarks,
+)
 from .waypoint_channel import WaypointChannel, build_waypoints
 
 
@@ -129,6 +140,10 @@ def _calculate_waypoint(index, point, config, jobs_dir, core, output):
         'source_lon': point['lon'],
         'source_lat': point['lat'],
         'source_depth_m': point['depth_m'],
+        # 双端运动：每个源站位可在同刻携带移动接收端的位置；缺省沿用固定接收器。
+        'receiver_lon': point.get('receiver_lon', config['receiver_lon']),
+        'receiver_lat': point.get('receiver_lat', config['receiver_lat']),
+        'receiver_depth_m': point.get('receiver_depth_m', config['receiver_depth_m']),
         'allow_empty_arrivals': True,
     }
     response = (
@@ -232,11 +247,235 @@ def _calculate_waypoints(
     return snapshots
 
 
+def _receiver_position_at(receiver_set, time_s):
+    """Return receiver (lon, lat, depth) at a given *global* simulation time.
+
+    ``time_s`` is on the shared timeline that starts at the earliest transmit
+    time; each measurement route subtracts its own start offset so its AUV only
+    begins moving at the configured measurement time.
+    """
+    if not receiver_set.get('moving'):
+        representative = receiver_set['representative']
+        return representative['lon'], representative['lat'], representative['depth_m']
+    waypoints = receiver_set['waypoints']
+    times = [float(point['emission_time_s']) for point in waypoints]
+    t = float(time_s) - float(receiver_set.get('offset_s', 0.0) or 0.0)
+    if t <= times[0]:
+        point = waypoints[0]
+        return point['lon'], point['lat'], point['depth_m']
+    if t >= times[-1]:
+        point = waypoints[-1]
+        return point['lon'], point['lat'], point['depth_m']
+    index = max(0, min(len(times) - 2, bisect_right(times, t) - 1))
+    span = times[index + 1] - times[index]
+    fraction = (t - times[index]) / span if span > 0 else 0.0
+    first, second = waypoints[index], waypoints[index + 1]
+    return (
+        first['lon'] + (second['lon'] - first['lon']) * fraction,
+        first['lat'] + (second['lat'] - first['lat']) * fraction,
+        first['depth_m'] + (second['depth_m'] - first['depth_m']) * fraction,
+    )
+
+
+def _receiver_calculation_points(
+    receiver_set, route_set, *, spacing, receiver_speed, duration_s,
+):
+    """Attach the moving receiver position to every Bellhop calculation point.
+
+    Fixed source + moving receiver is sampled over the source duration so the
+    channel still varies with time even when only the receiver moves.
+    """
+    base_points = route_set['calculation_points']
+    source_offset = float(route_set.get('offset_s', 0.0) or 0.0)
+    if not receiver_set.get('moving'):
+        return base_points
+    if route_set.get('fixed'):
+        duration = max(0.0, float(duration_s))
+        speed_mps = max(0.1, float(receiver_speed) * 1852 / 3600)
+        step = max(float(spacing) / speed_mps, 1e-3)
+        count = max(1, int(math.ceil(duration / step))) if duration > 0 else 1
+        points = []
+        for t in np.linspace(0.0, duration, count + 1):
+            rlon, rlat, rdepth = _receiver_position_at(receiver_set, source_offset + float(t))
+            points.append({
+                **base_points[0],
+                'emission_time_s': float(t),
+                'receiver_lon': rlon,
+                'receiver_lat': rlat,
+                'receiver_depth_m': rdepth,
+            })
+        return points
+    points = []
+    for point in base_points:
+        rlon, rlat, rdepth = _receiver_position_at(
+            receiver_set, source_offset + float(point['emission_time_s'])
+        )
+        points.append({
+            **point,
+            'receiver_lon': rlon,
+            'receiver_lat': rlat,
+            'receiver_depth_m': rdepth,
+        })
+    return points
+
+
+def _field_waymarks(receiver_set, route_set, *, output_spacing, receiver_speed, duration_s):
+    """Waymarks (source + receiver position per time) for field-grid interpolation."""
+    fixed_source = bool(route_set.get('fixed'))
+    moving_receiver = bool(receiver_set.get('moving'))
+    representative = receiver_set['representative']
+    source_offset = float(route_set.get('offset_s', 0.0) or 0.0)
+    if fixed_source:
+        source_point = route_set['points'][0]
+        if moving_receiver:
+            duration = max(0.0, float(duration_s))
+            speed_mps = max(0.1, float(receiver_speed) * 1852 / 3600)
+            step = max(float(output_spacing) / speed_mps, 1e-3)
+            count = max(1, int(math.ceil(duration / step))) if duration > 0 else 1
+            waymarks = []
+            for t in np.linspace(0.0, duration, count + 1):
+                rlon, rlat, rdepth = _receiver_position_at(receiver_set, source_offset + float(t))
+                waymarks.append({
+                    **source_point,
+                    'emission_time_s': float(t),
+                    'receiver_lon': rlon,
+                    'receiver_lat': rlat,
+                    'receiver_depth_m': rdepth,
+                })
+            return waymarks
+        start = {
+            **source_point,
+            'emission_time_s': 0.0,
+            'receiver_lon': representative['lon'],
+            'receiver_lat': representative['lat'],
+            'receiver_depth_m': representative['depth_m'],
+        }
+        end = {**start, 'emission_time_s': max(0.001, float(duration_s))}
+        return [start, end]
+    source_points = route_set.get('public_points') or route_set.get('points') or []
+    waymarks = []
+    for point in source_points:
+        if moving_receiver:
+            rlon, rlat, rdepth = _receiver_position_at(
+                receiver_set, source_offset + float(point['emission_time_s'])
+            )
+        else:
+            rlon, rlat, rdepth = (
+                representative['lon'], representative['lat'], representative['depth_m']
+            )
+        waymarks.append({
+            **point,
+            'receiver_lon': rlon,
+            'receiver_lat': rlat,
+            'receiver_depth_m': rdepth,
+        })
+    if len(waymarks) < 2:
+        base = waymarks[0] if waymarks else {
+            **route_set['points'][0],
+            'receiver_lon': representative['lon'],
+            'receiver_lat': representative['lat'],
+            'receiver_depth_m': representative['depth_m'],
+        }
+        return [
+            {**base, 'emission_time_s': 0.0},
+            {**base, 'emission_time_s': max(0.001, float(duration_s))},
+        ]
+    return waymarks
+
+
+def _build_relative_field_grid(route_sets, receiver_sets, config, spacing):
+    """Create one trajectory-independent range/depth field grid for Grid Waymark."""
+    source_points = [
+        (float(point['lon']), float(point['lat']), float(point['depth_m']))
+        for route in route_sets for point in route['points']
+    ]
+    receiver_points = [
+        (float(point['lon']), float(point['lat']), float(point['depth_m']))
+        for receiver_set in receiver_sets for point in receiver_set['points']
+    ]
+    if not source_points:
+        raise ValueError('Grid Waymark 需要至少一个发射站位。')
+    reference_lon, reference_lat, _ = source_points[0]
+    if receiver_points:
+        mean_lon = sum(point[0] for point in receiver_points) / len(receiver_points)
+        mean_lat = sum(point[1] for point in receiver_points) / len(receiver_points)
+        reference_bearing = grid_bearing_deg(reference_lon, reference_lat, mean_lon, mean_lat)
+    else:
+        reference_bearing = 0.0
+
+    # 网格只需覆盖“同一时刻发射-接收”的实际相对距离。
+    max_range = 0.0
+    for route in route_sets:
+        fixed_source = bool(route.get('fixed'))
+        source_offset = float(route.get('offset_s', 0.0) or 0.0)
+        for point in (route.get('public_points') or route.get('points') or []):
+            time_s = float(point.get('emission_time_s') or 0.0)
+            # 固定声源对移动接收端：还要覆盖发射时长末端的位置。
+            eval_times = [time_s] if not fixed_source else [0.0, float(config['duration_s'])]
+            for receiver_set in receiver_sets:
+                for eval_time in eval_times:
+                    rlon, rlat, _ = _receiver_position_at(receiver_set, source_offset + eval_time)
+                    distance = grid_distance_m(float(point['lon']), float(point['lat']), rlon, rlat)
+                    if distance > max_range:
+                        max_range = distance
+    max_range = max(max_range + float(spacing), float(spacing))
+
+    source_depths = sorted({round(point[2], 2) for point in source_points})
+    receiver_depths = sorted({round(point[2], 2) for point in receiver_points})
+    if not receiver_depths:
+        receiver_depths = [round(float(config['receiver_depth_m']), 2)]
+
+    def cap_axis(values, maximum=12):
+        if len(values) <= maximum:
+            return values
+        sampled = np.linspace(float(values[0]), float(values[-1]), maximum)
+        return sorted({round(float(value), 2) for value in sampled})
+
+    # 航迹点密集时深度可能逐点变化；限制轴规模，避免预计算节点爆炸。
+    source_depths = cap_axis(source_depths)
+    receiver_depths = cap_axis(receiver_depths)
+
+    def make_ranges(step):
+        step = max(1.0, float(step))
+        if step >= max_range:
+            return np.asarray([0.0, max_range], dtype=float)
+        count = int(math.ceil(max_range / step))
+        return np.linspace(0.0, max_range, count + 1)
+
+    range_step = float(spacing)
+    ranges = make_ranges(range_step)
+    while (
+        len(ranges) * len(source_depths) * len(receiver_depths) > MAX_GRID_NODES
+        and range_step < max_range
+    ):
+        range_step *= 2.0
+        ranges = make_ranges(range_step)
+    if len(ranges) * len(source_depths) * len(receiver_depths) > MAX_GRID_NODES:
+        raise ValueError(
+            'Grid Waymark 预计算节点过多：请增大航迹点间距或缩小接收纵深范围。'
+        )
+    return build_relative_field_plan(
+        reference_lon, reference_lat, reference_bearing,
+        ranges, receiver_depths, source_depths,
+    )
+
+
 def run(request, jobs_dir, core, progress, cancelled):
     from .. import signal_transmission_service as s
     config = s._normalize_request(request)
     fs = config['sample_rate']
     spacing = s._number(request, ('waypoint_spacing_m',), 1852, 'Waypoint间距', minimum=1, maximum=18520)
+    channel_model = str(request.get('time_varying_channel_model', 'waypoint')).strip().lower()
+    if channel_model not in {'waypoint', 'grid_waymark'}:
+        raise ValueError('时变信道模型只能是 waypoint 或 grid_waymark。')
+    grid_output_spacing = s._number(
+        request, ('grid_waymark_output_spacing_m',), GRID_WAYMARK_OUTPUT_SPACING_M,
+        'Grid Waymark输出间距', minimum=1, maximum=1000,
+    )
+    grid_depth_spacing = s._number(
+        request, ('grid_waymark_depth_spacing_m',), 50,
+        'Grid Waymark深度网格间距', minimum=1, maximum=1000,
+    )
     speed = s._number(request, ('vessel_speed_kn',), 4, '航速', minimum=.1, maximum=60)
     route_specs = config['source_routes']
     receiver_specs = config['receivers']
@@ -252,7 +491,17 @@ def run(request, jobs_dir, core, progress, cancelled):
             points = [start, {**start, 'emission_time_s': config['duration_s']}]
             calculation_points = points[:1]
             public_points = points[:1]
+            grid_plan = None
+        elif channel_model == 'grid_waymark':
+            # 论文式 Grid Waymark：不再沿该航线建源位置网格，而是使用一张
+            # 与航迹无关的相对距离/深度场网格，输出航迹点仅做插值。
+            grid_plan = None
+            output_spacing = min(float(spacing), float(grid_output_spacing))
+            points = build_waypoints(route_points, speed, output_spacing)
+            calculation_points = []
+            public_points = points
         else:
+            grid_plan = None
             points = build_waypoints(route_points, speed, spacing)
             calculation_points = points
             public_points = points
@@ -262,7 +511,69 @@ def run(request, jobs_dir, core, progress, cancelled):
         route_sets.append(dict(
             id=route['id'], points=points, calculation_points=calculation_points,
             public_points=public_points, fixed=fixed, offset_s=offset,
+            grid_plan=grid_plan,
+            field_grid=channel_model == 'grid_waymark',
+            # 每条航线是独立目标，保留自己的发射频率与声源级。
+            frequencies_hz=route.get('frequencies_hz') or config['frequencies_hz'],
+            source_band_levels_db=route.get('source_band_levels_db'),
+            source_level_db=route.get('source_level_db', config['source_level_db']),
+            signal_type=route.get('signal_type', config['signal_type']),
+            bandwidth_hz=route.get('bandwidth_hz', config.get('bandwidth_hz', 0.0)),
+            pulse_width_ms=route.get('pulse_width_ms', config['pulse_width_ms']),
+            pulse_repetition_s=route.get('pulse_repetition_s', config['pulse_repetition_s']),
+            chirp_direction=route.get('chirp_direction', 'up'),
         ))
+    receiver_speed = s._number(
+        request, ('receiver_speed_kn', 'receiverSpeedKn'), speed,
+        '接收端航速', minimum=.1, maximum=60,
+    )
+    receiver_route_specs = config.get('receiver_routes') or []
+    receiver_parsed_times = [
+        s._parse_utc_time(route.get('transmit_time'))
+        for route in receiver_route_specs
+    ]
+    receiver_time_origin = time_origin
+    if receiver_time_origin is None:
+        valid_receiver_times = [value for value in receiver_parsed_times if value is not None]
+        receiver_time_origin = min(valid_receiver_times) if valid_receiver_times else None
+    receiver_sets = []
+    if receiver_route_specs:
+        for receiver_index, receiver_route in enumerate(receiver_route_specs):
+            points = receiver_route['points']
+            route_speed = float(receiver_route.get('speed_kn') or receiver_speed)
+            moving = len(points) >= 2
+            waypoints = build_waypoints(points, route_speed, spacing) if moving else None
+            representative = points[0]
+            receiver_offset = 0.0
+            if receiver_time_origin is not None and receiver_parsed_times[receiver_index] is not None:
+                receiver_offset = max(
+                    0.0,
+                    (receiver_parsed_times[receiver_index] - receiver_time_origin).total_seconds(),
+                )
+            receiver_sets.append({
+                'id': receiver_route['id'],
+                'moving': moving,
+                'waypoints': waypoints,
+                'points': points,
+                'offset_s': receiver_offset,
+                'representative': {
+                    'id': receiver_route['id'],
+                    'lon': representative['lon'],
+                    'lat': representative['lat'],
+                    'depth_m': representative['depth_m'],
+                },
+            })
+    else:
+        for receiver in receiver_specs:
+            receiver_sets.append({
+                'id': receiver['id'],
+                'moving': False,
+                'waypoints': None,
+                'points': [receiver],
+                'offset_s': 0.0,
+                'representative': dict(receiver),
+            })
+    receiver_specs = [dict(receiver_set['representative']) for receiver_set in receiver_sets]
     job_id = secrets.token_hex(6)
     output = Path(jobs_dir)/job_id/'continuous'
     output.mkdir(parents=True, exist_ok=True)
@@ -273,12 +584,45 @@ def run(request, jobs_dir, core, progress, cancelled):
         )
     except (TypeError, ValueError):
         pass
+    output_spacing = min(float(spacing), float(grid_output_spacing))
+    field_plan = None
+    field_snapshots = None
+    if channel_model == 'grid_waymark':
+        # 论文式：先一次性预计算与航迹无关的相对距离/深度场网格，
+        # 之后所有发射/接收航线只做插值，不再逐条航线跑 Bellhop。
+        field_plan = _build_relative_field_grid(route_sets, receiver_sets, config, spacing)
+        field_output = output / 'grid_field'
+        field_output.mkdir(parents=True, exist_ok=True)
+        plan_meta = {
+            key: (value.tolist() if hasattr(value, 'tolist') else value)
+            for key, value in field_plan.items() if key != 'nodes'
+        }
+        (field_output / 'grid_plan.json').write_text(
+            json.dumps(plan_meta, ensure_ascii=False), encoding='utf-8'
+        )
+        field_config = {
+            **config,
+            'receiver_lon': field_plan['reference_lon'],
+            'receiver_lat': field_plan['reference_lat'],
+            'receiver_depth_m': config['receiver_depth_m'],
+            'source_route': route_sets[0]['points'],
+        }
+        field_snapshots = _calculate_waypoints(
+            field_plan['nodes'], field_config, jobs_dir, core, field_output,
+            lambda phase, percent, message: progress(
+                'grid_waymark', percent, f'预计算Grid Waymark场网格：{message}'
+            ),
+            cancelled,
+        )
+        if field_snapshots is None or cancelled.is_set():
+            return
     total_station_sets = len(receiver_specs) * len(route_sets)
     completed_station_sets = 0
     receiver_channels = []
     all_snapshots = []
     path_manifest = {}
-    for receiver_index, receiver in enumerate(receiver_specs):
+    for receiver_index, receiver_set in enumerate(receiver_sets):
+        receiver = receiver_set['representative']
         receiver_config = {
             **config,
             'receiver_lon': receiver['lon'], 'receiver_lat': receiver['lat'],
@@ -289,30 +633,64 @@ def run(request, jobs_dir, core, progress, cancelled):
             combo_output = output / f"receiver_{receiver_index + 1}" / f"route_{route_index + 1}"
             combo_output.mkdir(parents=True, exist_ok=True)
             receiver_config['source_route'] = route_set['points']
-            progress('waypoint', round(50 * completed_station_sets / max(1, total_station_sets)),
-                     f"计算接收器 {receiver_index + 1}/{len(receiver_specs)} · 航线 {route_index + 1}/{len(route_sets)}")
-            snapshots = _calculate_waypoints(
-                route_set['calculation_points'], receiver_config, jobs_dir, core,
-                combo_output, lambda *_: None, cancelled,
-            )
-            if snapshots is None or cancelled.is_set():
-                return
-            if route_set['fixed']:
-                snapshots = [snapshots[0], {
-                    **snapshots[0], 'emission_time_s': config['duration_s'],
-                }]
+            is_field_grid = channel_model == 'grid_waymark'
+            phase_name = 'grid_waymark' if is_field_grid else 'waypoint'
+            model_label = 'Grid Waymark场网格插值' if is_field_grid else 'Waypoint'
+            progress(phase_name, round(50 * completed_station_sets / max(1, total_station_sets)),
+                     f"计算接收器 {receiver_index + 1}/{len(receiver_sets)} · 航线 {route_index + 1}/{len(route_sets)} · {model_label}")
+            if is_field_grid:
+                waymarks = _field_waymarks(
+                    receiver_set, route_set,
+                    output_spacing=output_spacing,
+                    receiver_speed=receiver_speed,
+                    duration_s=config['duration_s'],
+                )
+                snapshots = interpolate_relative_field_waymarks(
+                    field_plan, field_snapshots, waymarks,
+                    sound_speed_m_s=config['sound_speed_m_s'],
+                )
+                (combo_output/'grid_waymarks.json').write_text(
+                    json.dumps(snapshots, ensure_ascii=False), encoding='utf-8'
+                )
+            else:
+                calculation_points = _receiver_calculation_points(
+                    receiver_set, route_set,
+                    spacing=spacing,
+                    receiver_speed=receiver_speed,
+                    duration_s=config['duration_s'],
+                )
+                snapshots = _calculate_waypoints(
+                    calculation_points, receiver_config, jobs_dir, core,
+                    combo_output, lambda *_: None, cancelled,
+                )
+                if snapshots is None or cancelled.is_set():
+                    return
+                if route_set['fixed'] and not receiver_set['moving']:
+                    snapshots = [snapshots[0], {
+                        **snapshots[0], 'emission_time_s': config['duration_s'],
+                    }]
             timed_channel = TimedWaypointChannel(snapshots, route_set['offset_s'])
             channels.append(timed_channel)
             all_snapshots.extend(snapshots)
             path_manifest[f"{receiver['id']}:{route_set['id']}"] = timed_channel.tracks
             completed_station_sets += 1
         receiver_channels.append(channels)
-    progress('waypoint_match', 52, '全部接收器与航线Waypoint完成，正在匹配并插值传播路径')
+    progress(
+        'waypoint_match', 52,
+        ('全部Grid Waymark网格完成，正在匹配并插值传播路径'
+         if channel_model == 'grid_waymark'
+         else '全部接收器与航线Waypoint完成，正在匹配并插值传播路径')
+    )
     end = max(route['offset_s'] + route['points'][-1]['emission_time_s'] for route in route_sets)
     tail = max((float(a['delay_s']) for w in all_snapshots for a in w['arrivals']), default=0)
     (output/'paths.json').write_text(json.dumps(path_manifest, ensure_ascii=False), encoding='utf-8')
     config['source_route'] = route_sets[0]['points']
     s._resolve_wenz_noise_spectra(config, core, progress)
+    # 多目标：每条航线都要有自己声源位置处的 Wenz 噪声谱；route 0 已由
+    # 上面的公共配置解析，其余航线用独立配置补充。
+    for route in route_sets[1:]:
+        route_noise_config = {**config, 'source_route': route['points']}
+        s._resolve_wenz_noise_spectra(route_noise_config, core, None)
     receiver_noise_spectra = []
     for receiver_index, receiver in enumerate(receiver_specs):
         if receiver_index == 0:
@@ -338,32 +716,78 @@ def run(request, jobs_dir, core, progress, cancelled):
         response = np.sqrt(fs/2 * 1e-12 * 10**(db/10))
         return StreamingFilter(firwin2(taps_count, frequency, response, fs=fs))
     receiver_noise = [noise_filter(spectrum) for spectrum in receiver_noise_spectra]
-    source_points = route_sets[0]['points']
-    source_noise_coefficients = [noise_filter(p.get('noise_spectrum')).b for p in source_points]
-    source_white_history = np.zeros(taps_count-1)
+    route_noise_coefficients = [
+        [noise_filter(point.get('noise_spectrum')).b for point in route['points']]
+        for route in route_sets
+    ]
+    route_white_histories = [np.zeros(taps_count-1) for _ in route_sets]
+    route_tx_rngs = [
+        np.random.default_rng(config['random_seed'] + 1 + route_index * 7919)
+        for route_index in range(len(route_sets))
+    ]
     rng_rx = [np.random.default_rng(config['random_seed'] + index * 1009) for index in range(len(receiver_specs))]
-    rng_tx = np.random.default_rng(config['random_seed']+1)
     sensitivity = s._hydrophone_sensitivity_response_db(frequency, config)
     response = np.where(np.isfinite(sensitivity), 1e6*10**(sensitivity/20)*10**(config['preamp_gain_db']/20), 0)
     hydrophones = [StreamingFilter(firwin2(taps_count, frequency, response, fs=fs)) for _ in receiver_specs]
     inverse = np.divide(1., response, out=np.zeros_like(response), where=response > 0)
     calibrations = [StreamingFilter(firwin2(taps_count, frequency, inverse, fs=fs)) for _ in receiver_specs]
-    frequencies = np.asarray(config['frequencies_hz'])
-    levels = config.get('source_band_levels_db')
-    weights = np.ones(len(frequencies)) if levels is None else 10**((np.asarray(levels)-max(levels))/20)
-    peaks = math.sqrt(2)*1e-6*10**(config['source_level_db']/20)*weights/np.linalg.norm(weights)
+    def route_peaks(route):
+        frequencies = np.asarray(route.get('frequencies_hz') or config['frequencies_hz'], dtype=float)
+        levels = route.get('source_band_levels_db')
+        weights = np.ones(len(frequencies)) if levels is None else 10**((np.asarray(levels)-max(levels))/20)
+        norm = float(np.linalg.norm(weights)) or 1.0
+        amplitude = math.sqrt(2)*1e-6*10**(float(route.get('source_level_db', config['source_level_db']))/20)/norm
+        return frequencies, weights*amplitude
+
+    def make_route_source(route, frequencies, peaks):
+        route_start = float(route['offset_s'])
+        route_end = route_start + float(route['points'][-1]['emission_time_s'])
+        signal_type = str(route.get('signal_type') or 'CW').upper()
+        if signal_type == 'LFM':
+            center = float(frequencies[0])
+            # 保证扫频范围不越过 0 / Nyquist。
+            bandwidth = min(
+                max(0.0, float(route.get('bandwidth_hz') or 0.0)),
+                1.8 * center,
+                max(0.0, fs - 2.0 * center) if center > fs / 2 else 2.0 * center,
+            )
+            pulse_width = max(1.0 / fs, float(route.get('pulse_width_ms') or 100.0) / 1000.0)
+            repetition = max(pulse_width, float(route.get('pulse_repetition_s') or pulse_width))
+            direction = str(route.get('chirp_direction') or 'up').lower()
+            f0 = center + bandwidth / 2.0 if direction == 'down' else center - bandwidth / 2.0
+            slope = (-1.0 if direction == 'down' else 1.0) * bandwidth / pulse_width
+            amplitude = float(peaks[0]) if len(peaks) else 0.0
+            def lfm_source(times):
+                local = times - route_start
+                pulse_time = np.mod(local, repetition)
+                phase = 2.0 * np.pi * (f0 * pulse_time + 0.5 * slope * pulse_time * pulse_time)
+                envelope = np.sin(np.pi * np.clip(pulse_time / pulse_width, 0.0, 1.0)) ** 2
+                active = (times >= route_start) & (times <= route_end) & (pulse_time < pulse_width)
+                return -1j * amplitude * envelope * np.exp(1j * phase) * active
+            return lfm_source
+        def route_source(times):
+            values = np.zeros(times.shape, complex)
+            for frequency, amplitude in zip(frequencies, peaks):
+                values += -1j*amplitude*np.exp(2j*np.pi*frequency*times)
+            active = (times >= route_start) & (times <= route_end)
+            return values * active
+        return route_source
+
+    route_sources = []
+    route_peak_norm = 0.0
+    for route in route_sets:
+        frequencies, peaks = route_peaks(route)
+        route_peak_norm += float(np.sum(np.abs(peaks)))
+        route_sources.append(make_route_source(route, frequencies, peaks))
+
     def source(times):
+        """多目标声源叠加；每个接收器随后用各航线自己的 source 计算通道。"""
         values = np.zeros(times.shape, complex)
-        for f, amplitude in zip(frequencies, peaks):
-            values += -1j*amplitude*np.exp(2j*np.pi*f*times)
-        active_routes = np.zeros(times.shape, float)
-        for route in route_sets:
-            route_start = route['offset_s']
-            route_end = route_start + route['points'][-1]['emission_time_s']
-            active_routes += ((times >= route_start) & (times <= route_end))
-        return values * active_routes
-    if config['signal_type'] != 'CW':
-        raise ValueError('连续Waypoint链路当前仅支持CW/多频信号。')
+        for route_source in route_sources:
+            values += route_source(times)
+        return values
+    if str(config['signal_type']).upper() not in {'CW', 'LFM'}:
+        raise ValueError('连续Waypoint链路当前仅支持CW/LFM信号。')
     block_size = min(fs*2, s.MAX_SAMPLE_COUNT)
     count = math.ceil((end+tail+2*(taps_count-1)/fs)*fs)
     manifest = dict(job_id=job_id, request_id=config['request_id'], duration_s=count/fs,
@@ -376,8 +800,22 @@ def run(request, jobs_dir, core, progress, cancelled):
                     path_count=sum(len(channel.tracks) for channels in receiver_channels for channel in channels), blocks=[],
                     waypoint_worker_count=WAYPOINT_WORKER_COUNT,
                     fixed_source=all(route['fixed'] for route in route_sets))
-    manifest.update(channel_model='emission-time matched paths with local PCHIP',
-                    reference_frequency_hz=float(np.mean(frequencies)),
+    manifest.update(channel_model=(
+                        'grid-waymark gathered arrivals with delay projection and local PCHIP'
+                        if channel_model == 'grid_waymark'
+                        else 'emission-time matched paths with local PCHIP'
+                    ),
+                    time_varying_channel_model=channel_model,
+                    grid_spacing_m=spacing if channel_model == 'grid_waymark' else None,
+                    grid_waymark_output_spacing_m=(
+                        grid_output_spacing if channel_model == 'grid_waymark' else None
+                    ),
+                    grid_node_count=(
+                        len(field_plan['nodes']) if field_plan is not None else None
+                    ),
+                    reference_frequency_hz=float(np.mean(config['frequencies_hz'])),
+                    route_frequencies_hz=[float(np.mean(route.get('frequencies_hz') or config['frequencies_hz']))
+                                          for route in route_sets],
                     gain_model='single-frequency Bellhop gain applied to transmitted band',
                     delay_gate_s=0.1, angle_gate_deg=20., fir_taps=taps_count,
                     sample_rate=fs, source_duration_s=end,
@@ -406,24 +844,33 @@ def run(request, jobs_dir, core, progress, cancelled):
             t = np.arange(start, min(count, start+block_size))/fs
             tx = source(t).real
             if config['noise_enabled']:
-                white = np.r_[source_white_history, rng_tx.normal(size=len(t))]
-                source_white_history = white[-(taps_count-1):].copy()
-                knots = np.asarray([p['emission_time_s'] for p in source_points])
-                left = np.clip(np.searchsorted(knots, t, side='right')-1, 0, len(knots)-2)
-                fraction = np.clip((t-knots[left])/(knots[left+1]-knots[left]), 0, 1)
-                for i in np.unique(np.r_[left, left+1]):
-                    shaped = fftconvolve(white, source_noise_coefficients[i], mode='valid')
-                    weight = np.where(left == i, 1-fraction, 0) + np.where(left+1 == i, fraction, 0)
-                    tx += weight*shaped
+                # 每个目标声源分别叠加自身航迹位置的环境噪声。
+                for route_index, route in enumerate(route_sets):
+                    white = np.r_[
+                        route_white_histories[route_index],
+                        route_tx_rngs[route_index].normal(size=len(t)),
+                    ]
+                    route_white_histories[route_index] = white[-(taps_count-1):].copy()
+                    knots = np.asarray([p['emission_time_s'] for p in route['points']])
+                    left = np.clip(np.searchsorted(knots, t, side='right')-1, 0, len(knots)-2)
+                    fraction = np.clip((t-knots[left])/(knots[left+1]-knots[left]), 0, 1)
+                    for i in np.unique(np.r_[left, left+1]):
+                        shaped = fftconvolve(white, route_noise_coefficients[route_index][i], mode='valid')
+                        weight = np.where(left == i, 1-fraction, 0) + np.where(left+1 == i, fraction, 0)
+                        tx += weight*shaped
             scale = config['adc_full_scale_v']
             max_code = (1 << (config['adc_bits']-1))-1
-            source_wav.write(tx/max(float(np.sum(peaks)), 1e-30))
+            source_wav.write(tx/max(route_peak_norm, 1e-30))
             filename = f'block_{start:012d}.npz'
             receiver_results = []
             stored = {'source_pressure_pa': tx, 'sample_start': start, 'sample_rate': fs}
             for receiver_index, receiver in enumerate(receiver_specs):
-                rx = sum((channel.receive(t, source) for channel in receiver_channels[receiver_index]),
-                         np.zeros(t.shape, complex)).real
+                # 每个接收器分别叠加各目标（航线）的到达结构；各通道使用
+                # 对应航线的独立声源频率，而不是全局单一 source。
+                rx = np.zeros(t.shape, complex)
+                for route_index, channel in enumerate(receiver_channels[receiver_index]):
+                    rx += channel.receive(t, route_sources[route_index])
+                rx = rx.real
                 if config['noise_enabled']:
                     rx += receiver_noise[receiver_index](rng_rx[receiver_index].normal(size=len(t)))
                 voltage = hydrophones[receiver_index](rx)

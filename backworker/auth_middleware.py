@@ -30,7 +30,16 @@ PUBLIC_PATHS = {
     "/auth/register",
 }
 
-PUBLIC_PREFIXES = ("/docs", "/redoc", "/openapi.json", "/static")
+PUBLIC_PREFIXES = (
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+    "/static",
+    # 本机只读环境数据（GEBCO / ERA5 / HYCOM），由 local_fields 路由提供。
+    "/api/gebco",
+    "/api/era5/wind",
+    "/api/hycom/current",
+)
 
 LOG_PREFIXES = (
     "/file/",
