@@ -18,7 +18,7 @@ from .waypoint_channel import build_waypoints
 
 
 GRID_WAYMARK_OUTPUT_SPACING_M = 50.0
-MAX_GRID_NODES = 2000
+MAX_GRID_NODES = 6000
 MAX_GRID_WAYMARKS = 2000
 
 EARTH_RADIUS_M = 6_371_008.8
@@ -66,50 +66,59 @@ def build_relative_field_plan(
     range_values_m: Sequence[float],
     receiver_depth_values_m: Sequence[float],
     source_depth_values_m: Sequence[float],
+    *,
+    bearing_values_deg: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Build a trajectory-independent range/depth/source-depth field grid.
+    """Build a trajectory-independent range/bearing/depth field grid.
 
     This follows the paper's Grid Waymark idea: one spatial grid is
     pre-computed and every waymark of any trajectory later gathers its
     arrivals from the surrounding grid nodes instead of re-running Bellhop.
-    The grid is expressed relative to a reference source position, so it does
-    not depend on the specific transmitter or receiver waypoint list.
+    The grid is expressed relative to a reference source position and a fixed
+    set of bearings, so receiver trajectories inside the same region reuse it.
     """
     ranges = np.asarray(sorted({max(0.0, float(value)) for value in range_values_m if np.isfinite(float(value))}), dtype=float)
     receiver_depths = np.asarray(sorted({float(value) for value in receiver_depth_values_m if np.isfinite(float(value))}), dtype=float)
     source_depths = np.asarray(sorted({float(value) for value in source_depth_values_m if np.isfinite(float(value))}), dtype=float)
-    if not len(ranges) or not len(receiver_depths) or not len(source_depths):
+    if bearing_values_deg:
+        bearings = np.asarray(sorted({float(value) % 360.0 for value in bearing_values_deg}), dtype=float)
+    else:
+        bearings = np.asarray([float(reference_bearing_deg) % 360.0], dtype=float)
+    if not len(ranges) or not len(receiver_depths) or not len(source_depths) or not len(bearings):
         raise ValueError("Grid Waymark relative field axes must be non-empty")
-    bearing = float(reference_bearing_deg) % 360.0
 
     nodes: list[dict[str, Any]] = []
     for source_index, source_depth in enumerate(source_depths):
-        for range_index, relative_range in enumerate(ranges):
-            # At zero range the source and receiver coincide; nudge that node
-            # slightly so Bellhop does not receive a degenerate geometry.
-            node_range = float(relative_range) if relative_range > 0.5 else 0.5
-            receiver_lon, receiver_lat = destination_lonlat(
-                reference_lon, reference_lat, bearing, node_range
-            )
-            for depth_index, receiver_depth in enumerate(receiver_depths):
-                nodes.append({
-                    "lon": float(reference_lon),
-                    "lat": float(reference_lat),
-                    "depth_m": float(source_depth),
-                    "receiver_lon": float(receiver_lon),
-                    "receiver_lat": float(receiver_lat),
-                    "receiver_depth_m": float(receiver_depth),
-                    "grid_source_depth_index": int(source_index),
-                    "grid_source_depth_m": float(source_depth),
-                    "grid_range_index": int(range_index),
-                    "grid_range_m": float(relative_range),
-                    "grid_depth_index": int(depth_index),
-                    "grid_depth_m": float(receiver_depth),
-                })
+        for bearing_index, bearing in enumerate(bearings):
+            for range_index, relative_range in enumerate(ranges):
+                # At zero range the source and receiver coincide; nudge that node
+                # slightly so Bellhop does not receive a degenerate geometry.
+                node_range = float(relative_range) if relative_range > 0.5 else 0.5
+                receiver_lon, receiver_lat = destination_lonlat(
+                    reference_lon, reference_lat, float(bearing), node_range
+                )
+                for depth_index, receiver_depth in enumerate(receiver_depths):
+                    nodes.append({
+                        "lon": float(reference_lon),
+                        "lat": float(reference_lat),
+                        "depth_m": float(source_depth),
+                        "receiver_lon": float(receiver_lon),
+                        "receiver_lat": float(receiver_lat),
+                        "receiver_depth_m": float(receiver_depth),
+                        "grid_source_depth_index": int(source_index),
+                        "grid_source_depth_m": float(source_depth),
+                        "grid_bearing_index": int(bearing_index),
+                        "grid_bearing_deg": float(bearing),
+                        "grid_range_index": int(range_index),
+                        "grid_range_m": float(relative_range),
+                        "grid_depth_index": int(depth_index),
+                        "grid_depth_m": float(receiver_depth),
+                    })
     return {
         "reference_lon": float(reference_lon),
         "reference_lat": float(reference_lat),
-        "reference_bearing_deg": bearing,
+        "reference_bearing_deg": float(bearings[0]),
+        "bearing_values_deg": bearings,
         "range_values_m": ranges,
         "receiver_depth_values_m": receiver_depths,
         "source_depth_values_m": source_depths,
@@ -138,16 +147,21 @@ def interpolate_relative_field_waymarks(
     ranges = np.asarray(plan["range_values_m"], dtype=float)
     receiver_depths = np.asarray(plan["receiver_depth_values_m"], dtype=float)
     source_depths = np.asarray(plan["source_depth_values_m"], dtype=float)
-    expected = len(ranges) * len(receiver_depths) * len(source_depths)
+    bearing_values = plan.get("bearing_values_deg")
+    if bearing_values is None or len(bearing_values) == 0:
+        bearing_values = [plan.get("reference_bearing_deg", 0.0)]
+    bearings = np.asarray(bearing_values, dtype=float)
+    expected = len(bearings) * len(ranges) * len(receiver_depths) * len(source_depths)
     if len(node_snapshots) != expected:
         raise ValueError(
             f"Grid snapshot count mismatch: expected {expected}, got {len(node_snapshots)}"
         )
     snapshot_by_index = {
         (
-            int(snapshot["grid_source_depth_index"]),
-            int(snapshot["grid_range_index"]),
-            int(snapshot["grid_depth_index"]),
+            int(snapshot.get("grid_source_depth_index", 0)),
+            int(snapshot.get("grid_bearing_index", 0)),
+            int(snapshot.get("grid_range_index", 0)),
+            int(snapshot.get("grid_depth_index", 0)),
         ): snapshot
         for snapshot in node_snapshots
     }
@@ -158,21 +172,27 @@ def interpolate_relative_field_waymarks(
         receiver_lat = float(waymark["receiver_lat"])
         receiver_depth = float(waymark["receiver_depth_m"])
         source_depth = float(waymark["depth_m"])
-        relative_range = distance_m(
-            float(waymark["lon"]), float(waymark["lat"]), receiver_lon, receiver_lat
-        )
+        source_lon = float(waymark["lon"])
+        source_lat = float(waymark["lat"])
+        relative_range = distance_m(source_lon, source_lat, receiver_lon, receiver_lat)
+        waymark_bearing = bearing_deg(source_lon, source_lat, receiver_lon, receiver_lat)
         s0, s1, sf = _axis_bracket(source_depths, source_depth)
+        b0, b1, bf = _bearing_bracket(bearings, waymark_bearing)
         r0, r1, rf = _axis_bracket(ranges, relative_range)
         z0, z1, zf = _axis_bracket(receiver_depths, receiver_depth)
-        corners: dict[tuple[int, int, int], float] = {}
+        corners: dict[tuple[int, int, int, int], float] = {}
         for source_index, source_weight in ((s0, 1.0 - sf), (s1, sf)):
-            for range_index, range_weight in ((r0, 1.0 - rf), (r1, rf)):
-                for depth_index, depth_weight in ((z0, 1.0 - zf), (z1, zf)):
-                    weight = float(source_weight) * float(range_weight) * float(depth_weight)
-                    if weight <= 1e-12:
-                        continue
-                    key = (source_index, range_index, depth_index)
-                    corners[key] = corners.get(key, 0.0) + weight
+            for bearing_index, bearing_weight in ((b0, 1.0 - bf), (b1, bf)):
+                for range_index, range_weight in ((r0, 1.0 - rf), (r1, rf)):
+                    for depth_index, depth_weight in ((z0, 1.0 - zf), (z1, zf)):
+                        weight = (
+                            float(source_weight) * float(bearing_weight)
+                            * float(range_weight) * float(depth_weight)
+                        )
+                        if weight <= 1e-12:
+                            continue
+                        key = (source_index, bearing_index, range_index, depth_index)
+                        corners[key] = corners.get(key, 0.0) + weight
         arrivals: list[dict[str, Any]] = []
         for key, weight in corners.items():
             snapshot = snapshot_by_index.get(key)
@@ -206,8 +226,9 @@ def interpolate_relative_field_waymarks(
                     "gain_imag": gain.imag,
                     "grid_weight": weight,
                     "grid_source_depth_index": key[0],
-                    "grid_range_index": key[1],
-                    "grid_depth_index": key[2],
+                    "grid_bearing_index": key[1],
+                    "grid_range_index": key[2],
+                    "grid_depth_index": key[3],
                 })
         reconstructed.append({
             **waymark,
@@ -215,6 +236,21 @@ def interpolate_relative_field_waymarks(
             "grid_field": {"corners": list(corners.keys())},
         })
     return reconstructed
+
+
+def _bearing_bracket(values: np.ndarray, target: float) -> tuple[int, int, float]:
+    """Circular bracket of a target bearing between sorted grid bearings."""
+    count = len(values)
+    if count == 1:
+        return 0, 0, 0.0
+    t = float(target) % 360.0
+    upper = int(np.searchsorted(values, t, side="right")) % count
+    lower = (upper - 1) % count
+    span = (float(values[upper]) - float(values[lower])) % 360.0
+    if span <= 1e-9:
+        span = 360.0
+    fraction = ((t - float(values[lower])) % 360.0) / span
+    return lower, upper, float(np.clip(fraction, 0.0, 1.0))
 
 
 

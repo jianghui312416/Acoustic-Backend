@@ -28,6 +28,8 @@ PORTAL_PLUGIN_SN_MAP: dict[str, int] = {
     "AnalyseIceRam3DTLRD": 21,
     "GetEnvDataRoute": 110,
     "GetEnvDataRegion": 145,
+    "AnalyseOceanFront": 145,
+    "AnalysePetEddy": 145,
     "GetEnvDataSourceList": 1,
     "FetchTimeToList": 2,
     "GetDataTypeMetaInfo": 1,

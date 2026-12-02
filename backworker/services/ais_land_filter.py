@@ -15,7 +15,7 @@ import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_GEBCO_PATHS = (
-    PROJECT_ROOT / "JD" / "HYdata" / "GEBCO_2026_sub_ice.nc"
+    PROJECT_ROOT / "JD" / "HYdata" / "GEBCO_2026_sub_ice.nc",
 )
 
 

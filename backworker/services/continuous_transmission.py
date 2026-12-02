@@ -5,8 +5,9 @@ import multiprocessing
 import secrets
 import shutil
 import struct
+import hashlib
 from bisect import bisect_right
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -22,10 +23,29 @@ from .grid_waymark import (
     interpolate_grid_waymarks,
     interpolate_relative_field_waymarks,
 )
+from .channel_impulse_response import (
+    _build_impulse_response,
+    _find_template_environment,
+    _generate_arrivals,
+    _records_at_point,
+)
 from .waypoint_channel import WaypointChannel, build_waypoints
 
 
 WAYPOINT_WORKER_COUNT = 4
+# 外层 4 个 spawn 进程隔离 NetCDF/HDF5 原生状态。解析三路径模型可以继续在
+# 每个进程内使用线程；Bellhop 会读写 NetCDF4，因此每个进程强制单线程。
+# Windows 的 netCDF4/HDF5 即使访问不同文件也不保证线程安全，否则可能报
+# “NetCDF: Problem with HDF5 dimscales”。
+WAYPOINT_THREADS_PER_PROCESS = 4
+
+
+def _safe_waypoint_thread_count(config, requested, item_count):
+    """Return a thread count that is safe for the selected propagation model."""
+    count = max(1, min(int(requested or 1), max(1, int(item_count or 1))))
+    if str(config.get('propagation_model', '')).strip().lower() == 'bellhop':
+        return 1
+    return count
 
 
 class IncrementalWavWriter:
@@ -176,7 +196,7 @@ def _calculate_waypoint(index, point, config, jobs_dir, core, output):
 
 
 def _calculate_waypoint_process(task):
-    """Process entry point; each worker owns an isolated NetCDF native state."""
+    """Single-waypoint process entry (kept for compatibility)."""
     index, point, config, jobs_dir, output = task
     core = None
     if config['propagation_model'] == 'bellhop':
@@ -189,51 +209,117 @@ def _calculate_waypoint_process(task):
     return index, snapshot
 
 
+def _calculate_waypoint_chunk_process(task):
+    """Process entry: run a chunk; Bellhop stays single-threaded per process."""
+    chunk, threads_per_process = task
+    if not chunk:
+        return []
+    config = chunk[0][2]
+    core = None
+    if config['propagation_model'] == 'bellhop':
+        # 子进程内导入，保证 NetCDF4/HDF5 原生状态在每个进程内独立；
+        # _safe_waypoint_thread_count 会禁止本进程再并发进入 HDF5。
+        from .. import backend_worker as core
+
+    def run_one(item):
+        index, point, item_config, jobs_dir, output = item
+        snapshot = _calculate_waypoint(
+            index, point, item_config, jobs_dir, core, Path(output)
+        )
+        if snapshot is None:
+            raise RuntimeError(f'Waypoint {index + 1} 没有返回有效结果。')
+        return index, snapshot
+
+    worker_count = _safe_waypoint_thread_count(
+        config, threads_per_process, len(chunk)
+    )
+    if worker_count <= 1:
+        return [run_one(item) for item in chunk]
+    results = []
+    with ThreadPoolExecutor(
+        max_workers=worker_count, thread_name_prefix='waypoint'
+    ) as pool:
+        futures = [pool.submit(run_one, item) for item in chunk]
+        try:
+            for future in as_completed(futures):
+                results.append(future.result())
+        except Exception:
+            for future in futures:
+                future.cancel()
+            raise
+    return results
+
+
+def _waypoint_chunk_indices(total, process_count):
+    """Split indices into round-robin chunks (about 2 chunks per process)."""
+    total = max(0, int(total))
+    if total == 0:
+        return []
+    processes = max(1, min(int(process_count or 1), total))
+    chunk_count = max(1, min(total, processes * 2))
+    chunks = [[] for _ in range(chunk_count)]
+    for index in range(total):
+        chunks[index % chunk_count].append(index)
+    return [chunk for chunk in chunks if chunk]
+
+
 def _calculate_waypoints(
     points, config, jobs_dir, core, output, progress, cancelled,
-    process_worker=_calculate_waypoint_process,
+    process_worker=_calculate_waypoint_chunk_process,
+    process_count=WAYPOINT_WORKER_COUNT,
+    threads_per_process=WAYPOINT_THREADS_PER_PROCESS,
 ):
-    """Run at most four isolated Waypoint processes, preserving route order."""
+    """按模型安全策略并行计算 Waypoint，并保持原始顺序。"""
     del core  # Bellhop core is imported independently inside every child.
-    snapshots = [None] * len(points)
-    worker_count = min(WAYPOINT_WORKER_COUNT, len(points))
+    total = len(points)
+    if total == 0:
+        return []
+    snapshots = [None] * total
+    processes = max(1, min(int(process_count or 1), total))
+    requested_threads = max(1, int(threads_per_process or 1))
+    # Enforce the safety rule here as well as in the child entry so custom
+    # process workers and future call sites cannot re-enable Bellhop threads.
+    threads = _safe_waypoint_thread_count(config, requested_threads, total)
+    # 拆成比进程数更多的块：每个进程一次处理一块，块内再开线程。
+    tasks = []
+    for chunk_indices in _waypoint_chunk_indices(total, processes):
+        chunk = [
+            (index, points[index], config, str(jobs_dir), str(output))
+            for index in chunk_indices
+        ]
+        tasks.append((chunk, threads))
+    if not tasks:
+        return []
+    active_processes = min(processes, len(tasks))
     executor = ProcessPoolExecutor(
-        max_workers=worker_count,
+        max_workers=active_processes,
         mp_context=multiprocessing.get_context('spawn'),
     )
-    futures = {
-        executor.submit(
-            process_worker,
-            (index, point, config, str(jobs_dir), str(output)),
-        ): index
-        for index, point in enumerate(points)
-    }
+    futures = {executor.submit(process_worker, task): task for task in tasks}
     completed = 0
     try:
         for future in as_completed(futures):
-            index = futures[future]
             if cancelled.is_set():
                 return None
             try:
-                result_index, snapshot = future.result()
+                chunk_results = future.result()
             except Exception as exc:
                 for pending in futures:
                     pending.cancel()
-                raise RuntimeError(
-                    f'Waypoint {index + 1}/{len(points)} 计算失败：{exc}'
-                ) from exc
-            if result_index != index:
-                raise RuntimeError(
-                    f'Waypoint并行结果索引异常：期望 {index}，实际 {result_index}'
-                )
-            if snapshot is None:
-                return None
-            snapshots[index] = snapshot
-            completed += 1
+                raise RuntimeError(f'Waypoint 并行计算失败：{exc}') from exc
+            for result_index, snapshot in chunk_results:
+                if snapshot is None:
+                    return None
+                if not (0 <= result_index < total):
+                    raise RuntimeError(f'Waypoint 并行结果索引越界：{result_index}')
+                snapshots[result_index] = snapshot
+            completed += len(chunk_results)
             progress(
                 'waypoint',
-                round(50 * completed / len(points)),
-                f'已完成Waypoint {completed}/{len(points)}（最多{worker_count}路并发）',
+                round(50 * completed / total),
+                f'已完成Waypoint {completed}/{total}'
+                f'（{active_processes}进程 × 每进程最多{threads}线程'
+                f'{"，HDF5安全模式" if threads == 1 and config.get("propagation_model") == "bellhop" else ""}）',
             )
     finally:
         if cancelled.is_set():
@@ -241,6 +327,200 @@ def _calculate_waypoints(
                 future.cancel()
         # Running children finish their isolated job directories before the
         # pool exits; queued tasks are cancelled after a disconnect/failure.
+        executor.shutdown(wait=True, cancel_futures=True)
+    if any(snapshot is None for snapshot in snapshots):
+        return None
+    return snapshots
+
+
+def _nearest_field_template(templates, bearing_deg):
+    target = float(bearing_deg or 0.0) % 360.0
+    return min(
+        templates,
+        key=lambda item: abs(((float(item['bearing']) - target + 180.0) % 360.0) - 180.0),
+    )
+
+
+def _prepare_field_templates(nodes, config, jobs_dir, core, output, progress=None, cancelled=None):
+    """Prepare one Bellhop ENV template per fixed bearing, once per run/process.
+
+    All Grid Waymark nodes share the same reference source position and source
+    depth; only bearing/range/receiver depth change.  The expensive environment
+    read + 2D TL run is therefore done once per bearing here (serial, NetCDF
+    safe), and worker threads later only run Bellhop arrivals (.arr), which do
+    not touch NetCDF/HDF5.
+    """
+    if not nodes:
+        return []
+    bearings = sorted({float(node.get('grid_bearing_deg', 0.0)) % 360.0 for node in nodes})
+    reference_lon = float(nodes[0]['lon'])
+    reference_lat = float(nodes[0]['lat'])
+    source_depth = float(nodes[0]['depth_m'])
+    max_range_m = max(float(node['grid_range_m']) for node in nodes)
+    max_receiver_depth = max(float(node['receiver_depth_m']) for node in nodes)
+    frequencies = config.get('frequencies_hz') or [1000.0]
+    frequency = int(round(float(np.mean(frequencies))))
+    templates = []
+    total = max(1, len(bearings))
+    for index, bearing in enumerate(bearings, 1):
+        if cancelled is not None and cancelled.is_set():
+            return templates
+        if progress:
+            progress(
+                'grid_waymark', round(10 * (index - 1) / total),
+                f'准备发射区域固定网格模板：方位 {bearing:g}°（{index}/{total}）',
+            )
+        portal_request = {
+            'coordX': reference_lon,
+            'coordY': reference_lat,
+            'srcDepth': source_depth,
+            'range': (max_range_m / 1000.0 + 1.0) / 1.852,
+            'azimuth': float(bearing),
+            'minFreq': frequency,
+            'maxFreq': frequency,
+            'grazingAngle': 0.0,
+            'beamWidth': 180.0,
+            'receiverDepthMax': max_receiver_depth,
+            'dataSource': config.get('dataSource', 'EnvReanalysis'),
+            'dataType': config.get('dataType', 'DT_ENV_SOUND'),
+            'time': config.get('time', ''),
+            'timeRes': config.get('timeRes', 0),
+            'coherent': False,
+            'isWaterChanged': True,
+        }
+        params, _row, _col = core._portal_2d_tl_params(portal_request)
+        params.update({
+            'n_rd': 2, 'n_range': 2,
+            'tl_n_rd': 16, 'tl_n_range': 16,
+        })
+        # 模板阶段串行读取 NetCDF/HDF5，并与同进程其它请求共享访问锁。
+        from ..netcdf_access_lock import locked as netcdf_read_locked
+        with netcdf_read_locked():
+            job_id, job_dir, _ = core._run_portal_job(params)
+        template_path = _find_template_environment(Path(job_dir), float(bearing))
+        templates.append({
+            'bearing': float(bearing),
+            'job_id': str(job_id),
+            'job_dir': str(job_dir),
+            'template_path': str(template_path),
+        })
+    if progress:
+        progress('grid_waymark', 10, f'固定网格模板就绪：{len(templates)} 个方位')
+    return templates
+
+
+def _field_node_snapshot(node, template, config):
+    """Run one Bellhop arrivals case (no NetCDF) for a grid node."""
+    range_km = max(0.001, float(node['grid_range_m']) / 1000.0)
+    receiver_depth = float(node['receiver_depth_m'])
+    beam_count = int(config.get('arrival_beam_count') or 2001)
+    alpha_min = -abs(float(config.get('depression_angle_deg') or 45.0))
+    alpha_max = abs(float(config.get('elevation_angle_deg') or 45.0))
+    arrivals = _generate_arrivals(
+        Path(template['job_dir']),
+        Path(template['template_path']),
+        receiver_depth,
+        range_km,
+        beam_count,
+        alpha_min,
+        alpha_max,
+    )
+    records = _records_at_point(arrivals.get('records', []), receiver_depth, range_km)
+    taps = _build_impulse_response(records)
+    return {**node, 'arrivals': taps}
+
+
+def _calculate_field_chunk_process(task):
+    chunk, threads_per_process, templates, config = task
+    if not chunk:
+        return []
+
+    def run_one(item):
+        index, node = item
+        template = _nearest_field_template(templates, node.get('grid_bearing_deg', 0.0))
+        return index, _field_node_snapshot(node, template, config)
+
+    worker_count = max(1, min(int(threads_per_process or 1), len(chunk)))
+    if worker_count <= 1:
+        return [run_one(item) for item in chunk]
+    results = []
+    with ThreadPoolExecutor(
+        max_workers=worker_count, thread_name_prefix='field-waypoint'
+    ) as pool:
+        futures = [pool.submit(run_one, item) for item in chunk]
+        try:
+            for future in as_completed(futures):
+                results.append(future.result())
+        except Exception:
+            for future in futures:
+                future.cancel()
+            raise
+    return results
+
+
+def _calculate_field_waypoints(
+    nodes, config, jobs_dir, core, output, progress, cancelled,
+    process_count=WAYPOINT_WORKER_COUNT,
+    threads_per_process=WAYPOINT_THREADS_PER_PROCESS,
+):
+    """Safe 4x4 Grid Waymark precompute.
+
+    Environment/templates are prepared once (serial, NetCDF safe); worker
+    threads only run Bellhop arrivals in isolated case directories.
+    """
+    total = len(nodes)
+    if total == 0:
+        return []
+    templates = _prepare_field_templates(
+        nodes, config, jobs_dir, core, output, progress, cancelled,
+    )
+    if cancelled.is_set():
+        return None
+    if not templates:
+        raise RuntimeError('未能准备 Grid Waymark 固定网格的方位模板。')
+    snapshots = [None] * total
+    processes = max(1, min(int(process_count or 1), total))
+    threads = max(1, int(threads_per_process or 1))
+    tasks = []
+    for chunk_indices in _waypoint_chunk_indices(total, processes):
+        chunk = [(index, nodes[index]) for index in chunk_indices]
+        tasks.append((chunk, threads, templates, config))
+    if not tasks:
+        return []
+    active_processes = min(processes, len(tasks))
+    executor = ProcessPoolExecutor(
+        max_workers=active_processes,
+        mp_context=multiprocessing.get_context('spawn'),
+    )
+    futures = {executor.submit(_calculate_field_chunk_process, task): task for task in tasks}
+    completed = 0
+    try:
+        for future in as_completed(futures):
+            if cancelled.is_set():
+                return None
+            try:
+                chunk_results = future.result()
+            except Exception as exc:
+                for pending in futures:
+                    pending.cancel()
+                raise RuntimeError(f'Grid Waymark 并行计算失败：{exc}') from exc
+            for result_index, snapshot in chunk_results:
+                if snapshot is None:
+                    return None
+                if not (0 <= result_index < total):
+                    raise RuntimeError(f'Grid Waymark 索引越界：{result_index}')
+                snapshots[result_index] = snapshot
+            completed += len(chunk_results)
+            progress(
+                'grid_waymark',
+                10 + round(40 * completed / total),
+                f'已完成Grid Waypoint {completed}/{total}'
+                f'（{active_processes}进程 × 每进程最多{threads}线程，线程只跑Bellhop arrivals）',
+            )
+    finally:
+        if cancelled.is_set():
+            for future in futures:
+                future.cancel()
         executor.shutdown(wait=True, cancel_futures=True)
     if any(snapshot is None for snapshot in snapshots):
         return None
@@ -383,8 +663,37 @@ def _field_waymarks(receiver_set, route_set, *, output_spacing, receiver_speed, 
     return waymarks
 
 
-def _build_relative_field_grid(route_sets, receiver_sets, config, spacing):
-    """Create one trajectory-independent range/depth field grid for Grid Waymark."""
+GRID_WAYMARK_CACHE_DIRNAME = '_grid_waymark_cache'
+GRID_WAYMARK_CACHE_VERSION = 3
+# 论文式固定网格：每个“发射区域（1° 单元）+ 环境时次”只建一张网格。
+# - 固定方位扇区（8 个，每 45°）
+# - 固定最大距离（100 km，超出按 50 km 桶扩展）
+# - 固定接收深度层（4 层，按水深分布）
+# - 源深度取本次仿真配置的发射深度（单层）
+# 区域内所有接收航迹复用；只有环境时次、发射区域或网格配置变化才重建。
+GRID_WAYMARK_REGION_CELL_DEG = 1.0
+GRID_WAYMARK_BEARING_VALUES_DEG = (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0)
+GRID_WAYMARK_FIXED_MAX_RANGE_M = 100_000.0
+GRID_WAYMARK_RANGE_BUCKET_M = 50_000.0
+GRID_WAYMARK_RECEIVER_DEPTH_LAYERS = 4
+
+
+def _cap_depth_axis(values, maximum=12):
+    values = sorted({round(float(value), 1) for value in values if math.isfinite(float(value))})
+    if len(values) <= maximum:
+        return values
+    sampled = np.linspace(float(values[0]), float(values[-1]), maximum)
+    return sorted({round(float(value), 1) for value in sampled})
+
+
+def _fixed_field_grid_params(route_sets, receiver_sets, config, spacing):
+    """Fixed region grid parameters (independent of the receiver trajectory).
+
+    The grid is anchored to a fixed-size region cell (``GRID_WAYMARK_REGION_CELL_DEG``)
+    containing the transmit route and uses a fixed bearing set, fixed maximum range
+    and fixed depth layers, so all receiver trajectories in the region reuse the
+    same cached grid.
+    """
     source_points = [
         (float(point['lon']), float(point['lat']), float(point['depth_m']))
         for route in route_sets for point in route['points']
@@ -395,45 +704,50 @@ def _build_relative_field_grid(route_sets, receiver_sets, config, spacing):
     ]
     if not source_points:
         raise ValueError('Grid Waymark 需要至少一个发射站位。')
-    reference_lon, reference_lat, _ = source_points[0]
-    if receiver_points:
-        mean_lon = sum(point[0] for point in receiver_points) / len(receiver_points)
-        mean_lat = sum(point[1] for point in receiver_points) / len(receiver_points)
-        reference_bearing = grid_bearing_deg(reference_lon, reference_lat, mean_lon, mean_lat)
-    else:
-        reference_bearing = 0.0
 
-    # 网格只需覆盖“同一时刻发射-接收”的实际相对距离。
-    max_range = 0.0
+    cell = GRID_WAYMARK_REGION_CELL_DEG
+    mean_lon = sum(point[0] for point in source_points) / len(source_points)
+    mean_lat = sum(point[1] for point in source_points) / len(source_points)
+    reference_lon = (math.floor(mean_lon / cell) + 0.5) * cell
+    reference_lat = (math.floor(mean_lat / cell) + 0.5) * cell
+
+    bearings = tuple(sorted({float(value) % 360.0 for value in GRID_WAYMARK_BEARING_VALUES_DEG})) or (0.0,)
+
+    # 实际最大相对距离只用于校验/扩展固定最大距离；区域固定值优先。
+    actual_max = 0.0
     for route in route_sets:
         fixed_source = bool(route.get('fixed'))
         source_offset = float(route.get('offset_s', 0.0) or 0.0)
         for point in (route.get('public_points') or route.get('points') or []):
             time_s = float(point.get('emission_time_s') or 0.0)
-            # 固定声源对移动接收端：还要覆盖发射时长末端的位置。
             eval_times = [time_s] if not fixed_source else [0.0, float(config['duration_s'])]
             for receiver_set in receiver_sets:
                 for eval_time in eval_times:
                     rlon, rlat, _ = _receiver_position_at(receiver_set, source_offset + eval_time)
                     distance = grid_distance_m(float(point['lon']), float(point['lat']), rlon, rlat)
-                    if distance > max_range:
-                        max_range = distance
-    max_range = max(max_range + float(spacing), float(spacing))
+                    if distance > actual_max:
+                        actual_max = distance
+    bucket = GRID_WAYMARK_RANGE_BUCKET_M
+    max_range = max(
+        GRID_WAYMARK_FIXED_MAX_RANGE_M,
+        math.ceil((actual_max + float(spacing)) / bucket) * bucket,
+    )
 
-    source_depths = sorted({round(point[2], 2) for point in source_points})
-    receiver_depths = sorted({round(point[2], 2) for point in receiver_points})
-    if not receiver_depths:
-        receiver_depths = [round(float(config['receiver_depth_m']), 2)]
+    # 固定深度层（按水深分布），覆盖区域内常见接收深度。
+    water_depth = max(100.0, float(config.get('water_depth_m') or 1000.0))
+    layer_min = 10.0
+    layer_max = max(layer_min, min(water_depth * 0.9, 2000.0))
+    layer_count = max(1, int(GRID_WAYMARK_RECEIVER_DEPTH_LAYERS))
+    if layer_count == 1:
+        receiver_depths = [round(layer_min, 1)]
+    else:
+        receiver_depths = sorted({
+            round(layer_min + (layer_max - layer_min) * index / (layer_count - 1), 1)
+            for index in range(layer_count)
+        })
+    source_depths = [round(float(config.get('source_depth_m') or 50.0), 1)]
 
-    def cap_axis(values, maximum=12):
-        if len(values) <= maximum:
-            return values
-        sampled = np.linspace(float(values[0]), float(values[-1]), maximum)
-        return sorted({round(float(value), 2) for value in sampled})
-
-    # 航迹点密集时深度可能逐点变化；限制轴规模，避免预计算节点爆炸。
-    source_depths = cap_axis(source_depths)
-    receiver_depths = cap_axis(receiver_depths)
+    range_step = max(1.0, float(spacing))
 
     def make_ranges(step):
         step = max(1.0, float(step))
@@ -442,22 +756,109 @@ def _build_relative_field_grid(route_sets, receiver_sets, config, spacing):
         count = int(math.ceil(max_range / step))
         return np.linspace(0.0, max_range, count + 1)
 
-    range_step = float(spacing)
     ranges = make_ranges(range_step)
     while (
-        len(ranges) * len(source_depths) * len(receiver_depths) > MAX_GRID_NODES
+        len(ranges) * len(source_depths) * len(bearings) * len(receiver_depths) > MAX_GRID_NODES
         and range_step < max_range
     ):
         range_step *= 2.0
         ranges = make_ranges(range_step)
-    if len(ranges) * len(source_depths) * len(receiver_depths) > MAX_GRID_NODES:
+    if len(ranges) * len(source_depths) * len(bearings) * len(receiver_depths) > MAX_GRID_NODES:
         raise ValueError(
             'Grid Waymark 预计算节点过多：请增大航迹点间距或缩小接收纵深范围。'
         )
+    return {
+        'reference_lon': float(reference_lon),
+        'reference_lat': float(reference_lat),
+        'reference_bearing': float(bearings[0]),
+        'bearing_values': [float(value) for value in bearings],
+        'range_step_m': float(range_step),
+        'range_values': [float(value) for value in ranges],
+        'source_depth_values': source_depths,
+        'receiver_depth_values': receiver_depths,
+    }
+
+
+def _field_grid_plan_from_params(params):
     return build_relative_field_plan(
-        reference_lon, reference_lat, reference_bearing,
-        ranges, receiver_depths, source_depths,
+        params['reference_lon'],
+        params['reference_lat'],
+        params['reference_bearing'],
+        params['range_values'],
+        params['receiver_depth_values'],
+        params['source_depth_values'],
+        bearing_values_deg=params.get('bearing_values'),
     )
+
+
+def _field_grid_signature(params, config):
+    """Environment + fixed-axis signature; cache hit means reuse the grid."""
+    return {
+        'version': GRID_WAYMARK_CACHE_VERSION,
+        'dataSource': str(config.get('dataSource', '')),
+        'dataType': str(config.get('dataType', '')),
+        'time': str(config.get('time', '')),
+        'timeRes': config.get('timeRes', 0),
+        'frequency_hz': round(float(np.mean(config['frequencies_hz'])), 3),
+        'arrival_beam_count': int(config['arrival_beam_count']),
+        'depression_angle_deg': round(float(config['depression_angle_deg']), 3),
+        'elevation_angle_deg': round(float(config['elevation_angle_deg']), 3),
+        'water_depth_m': round(float(config['water_depth_m']), 1),
+        'sound_speed_m_s': round(float(config['sound_speed_m_s']), 1),
+        'propagation_model': str(config.get('propagation_model', 'bellhop')),
+        'reference_lon': round(params['reference_lon'], 4),
+        'reference_lat': round(params['reference_lat'], 4),
+        'reference_bearing_deg': round(params['reference_bearing'], 3),
+        'bearing_values': [round(float(value), 3) for value in (params.get('bearing_values') or [])],
+        'range_step_m': round(params['range_step_m'], 3),
+        'max_range_m': round(params['range_values'][-1], 3),
+        'source_depth_values': [round(float(value), 3) for value in params['source_depth_values']],
+        'receiver_depth_values': [round(float(value), 3) for value in params['receiver_depth_values']],
+    }
+
+
+def _field_cache_key(signature):
+    payload = json.dumps(signature, ensure_ascii=False, sort_keys=True).encode('utf-8')
+    return hashlib.sha1(payload).hexdigest()
+
+
+def _slim_field_snapshot(snapshot):
+    keep = (
+        'grid_source_depth_index', 'grid_source_depth_m',
+        'grid_bearing_index', 'grid_bearing_deg',
+        'grid_range_index', 'grid_range_m',
+        'grid_depth_index', 'grid_depth_m',
+        'arrivals',
+    )
+    return {key: snapshot[key] for key in keep if key in snapshot}
+
+
+def _load_field_cache(cache_path):
+    try:
+        with Path(cache_path).open('r', encoding='utf-8') as handle:
+            payload = json.load(handle)
+        snapshots = payload.get('snapshots')
+        return snapshots if isinstance(snapshots, list) and snapshots else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _save_field_cache(cache_path, signature, snapshots):
+    try:
+        path = Path(cache_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = path.with_suffix(path.suffix + '.tmp')
+        with temp_path.open('w', encoding='utf-8') as handle:
+            json.dump({'signature': signature, 'snapshots': snapshots}, handle, ensure_ascii=False)
+        temp_path.replace(path)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _build_relative_field_grid(route_sets, receiver_sets, config, spacing):
+    """Compatibility wrapper: fixed params -> relative field grid plan."""
+    params = _fixed_field_grid_params(route_sets, receiver_sets, config, spacing)
+    return _field_grid_plan_from_params(params)
 
 
 def run(request, jobs_dir, core, progress, cancelled):
@@ -477,6 +878,18 @@ def run(request, jobs_dir, core, progress, cancelled):
         'Grid Waymark深度网格间距', minimum=1, maximum=1000,
     )
     speed = s._number(request, ('vessel_speed_kn',), 4, '航速', minimum=.1, maximum=60)
+    # 解析模型可使用 4×4；Bellhop 因 NetCDF/HDF5 线程安全限制自动收敛为 4×1。
+    waypoint_processes = int(round(s._number(
+        request, ('waypoint_process_count', 'waypointProcessCount'),
+        WAYPOINT_WORKER_COUNT, 'Waypoint进程数', minimum=1, maximum=16,
+    )))
+    requested_waypoint_threads = int(round(s._number(
+        request, ('waypoint_threads_per_process', 'waypointThreadsPerProcess'),
+        WAYPOINT_THREADS_PER_PROCESS, 'Waypoint每进程线程数', minimum=1, maximum=16,
+    )))
+    # Grid Waymark 的固定场网格使用安全 4×4（线程只跑 arrivals）；
+    # 通用 Waypoint 路径仍由 _calculate_waypoints 内部按模型强制安全线程数。
+    waypoint_threads = requested_waypoint_threads
     route_specs = config['source_routes']
     receiver_specs = config['receivers']
     parsed_times = [s._parse_utc_time(route.get('transmit_time')) for route in route_specs]
@@ -588,34 +1001,61 @@ def run(request, jobs_dir, core, progress, cancelled):
     field_plan = None
     field_snapshots = None
     if channel_model == 'grid_waymark':
-        # 论文式：先一次性预计算与航迹无关的相对距离/深度场网格，
-        # 之后所有发射/接收航线只做插值，不再逐条航线跑 Bellhop。
-        field_plan = _build_relative_field_grid(route_sets, receiver_sets, config, spacing)
-        field_output = output / 'grid_field'
-        field_output.mkdir(parents=True, exist_ok=True)
-        plan_meta = {
-            key: (value.tolist() if hasattr(value, 'tolist') else value)
-            for key, value in field_plan.items() if key != 'nodes'
-        }
-        (field_output / 'grid_plan.json').write_text(
-            json.dumps(plan_meta, ensure_ascii=False), encoding='utf-8'
-        )
-        field_config = {
-            **config,
-            'receiver_lon': field_plan['reference_lon'],
-            'receiver_lat': field_plan['reference_lat'],
-            'receiver_depth_m': config['receiver_depth_m'],
-            'source_route': route_sets[0]['points'],
-        }
-        field_snapshots = _calculate_waypoints(
-            field_plan['nodes'], field_config, jobs_dir, core, field_output,
-            lambda phase, percent, message: progress(
-                'grid_waymark', percent, f'预计算Grid Waymark场网格：{message}'
-            ),
-            cancelled,
-        )
-        if field_snapshots is None or cancelled.is_set():
-            return
+        # 论文式固定网格：参考区域/方位扇区/最大距离桶固定，按环境时次做磁盘缓存。
+        # 同一环境时次下重画航迹，只要仍落在同一参考单元/方位扇区/距离桶，
+        # 就直接复用缓存，不再跑 Bellhop。
+        grid_params = _fixed_field_grid_params(route_sets, receiver_sets, config, spacing)
+        field_plan = _field_grid_plan_from_params(grid_params)
+        signature = _field_grid_signature(grid_params, config)
+        cache_dir = Path(jobs_dir) / GRID_WAYMARK_CACHE_DIRNAME
+        cache_path = cache_dir / f'{_field_cache_key(signature)}.json'
+        field_snapshots = _load_field_cache(cache_path)
+        if field_snapshots is None:
+            field_output = output / 'grid_field'
+            field_output.mkdir(parents=True, exist_ok=True)
+            plan_meta = {
+                key: (value.tolist() if hasattr(value, 'tolist') else value)
+                for key, value in field_plan.items() if key != 'nodes'
+            }
+            (field_output / 'grid_plan.json').write_text(
+                json.dumps(plan_meta, ensure_ascii=False), encoding='utf-8'
+            )
+            field_config = {
+                **config,
+                'receiver_lon': field_plan['reference_lon'],
+                'receiver_lat': field_plan['reference_lat'],
+                'receiver_depth_m': config['receiver_depth_m'],
+                'source_route': route_sets[0]['points'],
+            }
+            if str(config.get('propagation_model', 'bellhop')).strip().lower() == 'bellhop':
+                # 安全 4×4：环境/方位模板只准备一次（串行，NetCDF 安全），
+                # 线程只跑 Bellhop arrivals（.arr），不并发访问 NetCDF/HDF5。
+                raw_snapshots = _calculate_field_waypoints(
+                    field_plan['nodes'], field_config, jobs_dir, core, field_output,
+                    lambda phase, percent, message: progress(
+                        'grid_waymark', percent, f'预计算Grid Waymark场网格：{message}'
+                    ),
+                    cancelled,
+                    process_count=waypoint_processes,
+                    threads_per_process=waypoint_threads,
+                )
+            else:
+                raw_snapshots = _calculate_waypoints(
+                    field_plan['nodes'], field_config, jobs_dir, core, field_output,
+                    lambda phase, percent, message: progress(
+                        'grid_waymark', percent, f'预计算Grid Waymark场网格：{message}'
+                    ),
+                    cancelled,
+                    process_count=waypoint_processes,
+                    threads_per_process=waypoint_threads,
+                )
+            if raw_snapshots is None or cancelled.is_set():
+                return
+            field_snapshots = [_slim_field_snapshot(snapshot) for snapshot in raw_snapshots]
+            _save_field_cache(cache_path, signature, field_snapshots)
+            progress('grid_waymark', 50, f'Grid Waymark场网格预计算完成（{len(field_snapshots)} 个计算点）')
+        else:
+            progress('grid_waymark', 50, f'复用Grid Waymark场网格缓存（{len(field_snapshots)} 个计算点）')
     total_station_sets = len(receiver_specs) * len(route_sets)
     completed_station_sets = 0
     receiver_channels = []
@@ -662,6 +1102,8 @@ def run(request, jobs_dir, core, progress, cancelled):
                 snapshots = _calculate_waypoints(
                     calculation_points, receiver_config, jobs_dir, core,
                     combo_output, lambda *_: None, cancelled,
+                    process_count=waypoint_processes,
+                    threads_per_process=waypoint_threads,
                 )
                 if snapshots is None or cancelled.is_set():
                     return
@@ -798,7 +1240,9 @@ def run(request, jobs_dir, core, progress, cancelled):
                     receivers=receiver_specs,
                     spacing_m=spacing, filter_latency_s=(taps_count-1)/fs,
                     path_count=sum(len(channel.tracks) for channels in receiver_channels for channel in channels), blocks=[],
-                    waypoint_worker_count=WAYPOINT_WORKER_COUNT,
+                    waypoint_worker_count=waypoint_processes,
+                    waypoint_threads_per_process=waypoint_threads,
+                    waypoint_threads_requested=requested_waypoint_threads,
                     fixed_source=all(route['fixed'] for route in route_sets))
     manifest.update(channel_model=(
                         'grid-waymark gathered arrivals with delay projection and local PCHIP'

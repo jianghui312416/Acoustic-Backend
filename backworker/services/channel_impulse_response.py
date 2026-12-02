@@ -297,6 +297,13 @@ def _build_impulse_response(records: Sequence[Mapping[str, Any]]) -> list[dict[s
     return sorted(taps, key=lambda item: item["delay_s"])
 
 
+# 信道冲激响应只需要一个轻量 TL 场来校验接收点仍在水体内，但 2×2 的端点
+# 网格对 Bellhop 几何波束过于稀疏：某些正常深海站位会恰好四点都未命中，
+# 生成全 NaN SHD 并让后续 arrivals 计算无机会执行。16×16 仍远小于常规
+# 301×101 场，同时给波束插值留下足够的内部采样点。
+CHANNEL_VALIDATION_GRID_COUNT = 16
+
+
 def _run_portal_job_for_point(
     payload: Mapping[str, Any],
     core: Any,
@@ -327,7 +334,12 @@ def _run_portal_job_for_point(
         "isWaterChanged": True,
     }
     params, _row, _col = core._portal_2d_tl_params(portal_request)
-    params.update({"n_rd": 2, "n_range": 2, "tl_n_rd": 2, "tl_n_range": 2})
+    params.update({
+        "n_rd": 2,
+        "n_range": 2,
+        "tl_n_rd": CHANNEL_VALIDATION_GRID_COUNT,
+        "tl_n_range": CHANNEL_VALIDATION_GRID_COUNT,
+    })
     job_id, job_dir, _ = core._run_portal_job(params)
     field = BellhopFieldSnapshot.load(core.JOBS_DIR, job_id)
     return job_id, Path(job_dir), field

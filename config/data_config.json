@@ -75,6 +75,30 @@
       "api0_tag": "salinity",
       "api1_data_type": "DT_ENV_SALT"
     },
+    "ssh": {
+      "mode": "file",
+      "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_ssh.nc",
+      "file_glob": "D:/JD/HYdata/*_ssh.nc",
+      "hycom_variable": "surf_el",
+      "api0_tag": "surf_el",
+      "api1_data_type": "DT_ENV_SSH"
+    },
+    "current_u": {
+      "mode": "file",
+      "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_u3z.nc",
+      "file_glob": "D:/JD/HYdata/*_u3z.nc",
+      "hycom_variable": "water_u",
+      "api0_tag": "water_u",
+      "api1_data_type": "DT_ENV_CURRENT_U"
+    },
+    "current_v": {
+      "mode": "file",
+      "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_v3z.nc",
+      "file_glob": "D:/JD/HYdata/*_v3z.nc",
+      "hycom_variable": "water_v",
+      "api0_tag": "water_v",
+      "api1_data_type": "DT_ENV_CURRENT_V"
+    },
     "topography": {
       "mode": "file",
       "file": "D:/JD/HYdata/GEBCO_2026_sub_ice.nc",

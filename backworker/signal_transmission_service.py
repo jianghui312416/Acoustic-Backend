@@ -615,14 +615,21 @@ def _resolve_wenz_noise_spectra(
 ) -> None:
     if not config["noise_enabled"] or config["noise_model"] != "wenz":
         return
+    # 先解析 Wenz 噪声谱，再进行多途到达结构/传播计算：这样网络或 AIS/气象
+    # 数据异常不会在昂贵的到达结构全部算完后才把整条链路作废。
     _progress(progress, "noise", 3, "正在获取 AIS 与气象并生成 Wenz 环境噪声谱")
+    warnings: list[str] = []
+    ais: dict[str, Any] = {}
     try:
         ais = _fetch_wenz_ais(config, core)
-        cache: dict[tuple[float, float], dict[str, Any]] = {}
+    except Exception as exc:  # noqa: BLE001 - 噪声不可用时降级继续
+        warnings.append(f"AIS 获取失败：{exc}")
+    cache: dict[tuple[float, float], dict[str, Any] | None] = {}
 
-        def spectrum_at(longitude: float, latitude: float) -> dict[str, Any]:
-            key = (round(float(longitude), 6), round(float(latitude), 6))
-            if key not in cache:
+    def spectrum_at(longitude: float, latitude: float) -> dict[str, Any] | None:
+        key = (round(float(longitude), 6), round(float(latitude), 6))
+        if key not in cache:
+            try:
                 forecast = _fetch_wenz_forecast(
                     float(longitude), float(latitude), int(config["sample_rate"]), ais, core
                 )
@@ -632,31 +639,39 @@ def _resolve_wenz_noise_spectra(
                     longitude=float(longitude),
                     latitude=float(latitude),
                 )
-            return cache[key]
+            except Exception as exc:  # noqa: BLE001 - 单点噪声失败回退白噪声
+                cache[key] = None
+                warnings.append(f"{float(longitude):.4f},{float(latitude):.4f}：{exc}")
+        return cache[key]
 
-        config["receiver_noise_spectrum"] = spectrum_at(
-            float(config["receiver_lon"]), float(config["receiver_lat"])
+    config["receiver_noise_spectrum"] = spectrum_at(
+        float(config["receiver_lon"]), float(config["receiver_lat"])
+    )
+    route = config["source_route"]
+    total = len(route) + 1
+    step = max(1, total // 50)
+    for index, point in enumerate(route, 2):
+        point["noise_spectrum"] = spectrum_at(float(point["lon"]), float(point["lat"]))
+        if index == 2 or index % step == 0 or index == total:
+            _progress(
+                progress, "noise", min(10, 3 + 7 * index // total),
+                f"正在生成 Wenz 环境噪声谱 {index}/{total}",
+            )
+    config["wenz_context"] = {
+        "ais_source": ais.get("source"),
+        "ais_snapshot_time_utc": ais.get("snapshot_time_utc"),
+        "ais_vessel_count": ais.get("vessel_count", len(ais.get("vessels") or [])),
+        "history_window_seconds": ais.get("history_window_seconds"),
+        "degraded": bool(warnings),
+        "warnings": warnings[:20],
+    }
+    if warnings:
+        # 不让噪声谱失败中断整条链路：缺失频点的 _add_noise 会自动回退到
+        # config["noise_level_db"] 的白噪声，到达结构照常继续计算。
+        _progress(
+            progress, "noise", 10,
+            f"Wenz 噪声谱部分不可用（{len(warnings)} 处），已回退默认噪声并继续计算到达结构",
         )
-        route = config["source_route"]
-        total = len(route) + 1
-        step = max(1, total // 50)
-        for index, point in enumerate(route, 2):
-            point["noise_spectrum"] = spectrum_at(float(point["lon"]), float(point["lat"]))
-            if index == 2 or index % step == 0 or index == total:
-                _progress(
-                    progress, "noise", min(10, 3 + 7 * index // total),
-                    f"正在生成 Wenz 环境噪声谱 {index}/{total}",
-                )
-        config["wenz_context"] = {
-            "ais_source": ais.get("source"),
-            "ais_snapshot_time_utc": ais.get("snapshot_time_utc"),
-            "ais_vessel_count": ais.get("vessel_count", len(ais.get("vessels") or [])),
-            "history_window_seconds": ais.get("history_window_seconds"),
-        }
-    except SignalTransmissionError:
-        raise
-    except Exception as exc:
-        raise SignalTransmissionError(f"Wenz 环境噪声生成失败：{exc}") from exc
 
 
 def _source_signal(config: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:

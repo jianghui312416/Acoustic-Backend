@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import ctypes
+import glob
 import hashlib
 import math
 import shutil
@@ -116,6 +117,46 @@ def data_source_file(config: Mapping[str, Any], kind: str, time_value: str = "")
         # 不能按各调用模块自身目录解析。
         path = Path(__file__).resolve().parent.parent / path
     return str(path.resolve())
+
+
+def data_source_files(config: Mapping[str, Any], kind: str) -> List[str]:
+    """返回 file 模式配置的全部本地文件，供多时次区域产品使用。"""
+    source = data_source_config(config, kind)
+    project_root = Path(__file__).resolve().parent.parent
+    configured: List[str] = []
+
+    raw_files = source.get("files")
+    if isinstance(raw_files, Mapping):
+        configured.extend(str(value).strip() for value in raw_files.values() if str(value).strip())
+    elif raw_files not in (None, ""):
+        if not isinstance(raw_files, Sequence) or isinstance(raw_files, (str, bytes)):
+            raise ValueError(f"DATA_SOURCES.{kind}.files 必须是时次映射或路径数组。")
+        configured.extend(str(value).strip() for value in raw_files if str(value).strip())
+
+    raw_globs = source.get("file_glob")
+    if raw_globs not in (None, ""):
+        patterns = [str(raw_globs)] if isinstance(raw_globs, (str, bytes)) else list(raw_globs)
+        for value in patterns:
+            pattern = Path(value).expanduser()
+            if not pattern.is_absolute():
+                pattern = project_root / pattern
+            configured.extend(glob.glob(str(pattern), recursive=True))
+
+    if not configured:
+        configured.append(data_source_file(config, kind))
+
+    resolved: List[str] = []
+    for value in configured:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = project_root / path
+        path = path.resolve()
+        if path.is_file():
+            resolved.append(str(path))
+    resolved = list(dict.fromkeys(resolved))
+    if not resolved:
+        raise FileNotFoundError(f"DATA_SOURCES.{kind} 未匹配到任何本地文件。")
+    return resolved
 
 
 def nearest_data_source_file(config: Mapping[str, Any], kind: str, time_value: str = "") -> str:

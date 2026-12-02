@@ -49,6 +49,35 @@ def parse_mode_summary(print_file: str | Path) -> Dict[str, Any]:
     }
 
 
+def _kraken_temp_dir(anchor: Path | None = None) -> Path:
+    """Kraken 专用临时目录：优先跟随正常任务目录（jobs/...）。
+
+    Bellhop/RAM 的输入输出都在 ``jobs/<job_id>/...`` 下；Kraken 的临时文件也
+    放在同一任务目录，避免依赖系统 TEMP。只有任务目录不可写时才退回项目
+    ``jobs`` 根目录。
+    """
+    candidates = []
+    configured = os.environ.get("KRAKEN_TEMP_DIR")
+    if configured:
+        candidates.append(Path(configured))
+    if anchor is not None:
+        candidates.append(Path(anchor))
+    project_root = Path(__file__).resolve().parents[2]
+    candidates.append(project_root / "jobs")
+    candidates.append(Path.cwd())
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / f".write_probe_{uuid.uuid4().hex}"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+            return candidate
+        except Exception:
+            continue
+    # 最后才尝试系统临时目录；某些环境会在这一步失败。
+    return Path(tempfile.gettempdir())
+
+
 def _read_legacy_field_shd(shade_file: str | Path) -> Dict[str, Any]:
     """兼容 2018 FIELD 未写 PlotType 标记的旧版矩形 SHD 文件。"""
     source = Path(shade_file)
@@ -62,15 +91,13 @@ def _read_legacy_field_shd(shade_file: str | Path) -> Dict[str, Any]:
     if marker:
         raise ValueError("SHD PlotType 不是旧版空标记，无法按兼容格式读取。")
     data[record_bytes:record_bytes + 10] = b"rectilin  "
-    temporary_path = None
+    # FIELD 工作目录本身可写，直接在同目录生成修复后的副本，不使用系统 temp。
+    temporary_path = source.with_name(f".{source.stem}.legacy-{uuid.uuid4().hex}.shd")
     try:
-        with tempfile.NamedTemporaryFile(suffix=".shd", delete=False) as stream:
-            stream.write(data)
-            temporary_path = Path(stream.name)
+        temporary_path.write_bytes(data)
         return read_shd_bin(temporary_path)
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        temporary_path.unlink(missing_ok=True)
 
 
 def load_field_result(shade_file: str | Path) -> Dict[str, Any]:
@@ -97,10 +124,9 @@ def _netcdf_writer(path: str | Path):
         with netCDF4.Dataset(str(target), "w", format="NETCDF4") as dataset:
             yield dataset
         return
-    descriptor, temporary_name = tempfile.mkstemp(prefix="kraken_netcdf_", suffix=".nc")
-    os.close(descriptor)
-    temporary = Path(temporary_name)
-    temporary.unlink(missing_ok=True)
+    # 不用 tempfile.mkstemp：部分 Windows 部署下系统临时目录不可用。
+    # 优先在当前 NetCDF 所在任务目录（jobs/...）内暂存。
+    temporary = _kraken_temp_dir(target.parent) / f"kraken_netcdf_{uuid.uuid4().hex}.nc"
     partial = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
     try:
         with netCDF4.Dataset(str(temporary), "w", format="NETCDF4") as dataset:

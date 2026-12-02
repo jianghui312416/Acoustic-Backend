@@ -6,6 +6,10 @@ __pycache__/
 .env.local
 .env.*.local
 bellhop.exe
+field.exe
+kraken.exe
+krakenc.exe
+bellhop3d.exe
 ram.exe
 tests/
 !tests/

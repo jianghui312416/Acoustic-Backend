@@ -179,6 +179,55 @@ class GridWaymarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             interpolate_relative_field_waymarks(plan, [], [])
 
+    def test_relative_field_interpolates_between_fixed_bearing_planes(self) -> None:
+        plan = {
+            "bearing_values_deg": np.asarray([0.0, 90.0]),
+            "range_values_m": np.asarray([100.0]),
+            "receiver_depth_values_m": np.asarray([15.0]),
+            "source_depth_values_m": np.asarray([50.0]),
+        }
+        snapshots = []
+        for bearing_index, (bearing, delay) in enumerate(((0.0, 1.0), (90.0, 2.0))):
+            snapshots.append({
+                "grid_source_depth_index": 0,
+                "grid_bearing_index": bearing_index,
+                "grid_range_index": 0,
+                "grid_depth_index": 0,
+                "grid_source_depth_m": 50.0,
+                "grid_bearing_deg": bearing,
+                "grid_range_m": 100.0,
+                "grid_depth_m": 15.0,
+                "arrivals": [{
+                    "delay_s": delay,
+                    "amplitude": 1.0,
+                    "phase_deg": 0.0,
+                    "gain_real": 1.0,
+                    "gain_imag": 0.0,
+                    "source_angle_deg": 0.0,
+                    "arrival_angle_deg": 0.0,
+                    "top_bounces": 0,
+                    "bottom_bounces": 0,
+                }],
+            })
+        receiver_lon, receiver_lat = destination_lonlat(0.0, 0.0, 45.0, 100.0)
+        waymarks = [{
+            "lon": 0.0,
+            "lat": 0.0,
+            "depth_m": 50.0,
+            "receiver_lon": receiver_lon,
+            "receiver_lat": receiver_lat,
+            "receiver_depth_m": 15.0,
+            "emission_time_s": 0.0,
+        }]
+        result = interpolate_relative_field_waymarks(
+            plan, snapshots, waymarks, sound_speed_m_s=100.0
+        )
+        arrivals = result[0]["arrivals"]
+        self.assertEqual(len(arrivals), 2)
+        self.assertAlmostEqual(sum(item["gain_real"] for item in arrivals), 1.0)
+        self.assertTrue(all(abs(item["grid_weight"] - 0.5) < 1e-9 for item in arrivals))
+        self.assertEqual(sorted(round(item["delay_s"], 6) for item in arrivals), [1.0, 2.0])
+
     def test_relative_field_waymarks_feed_existing_continuous_channel(self) -> None:
         plan = {
             "range_values_m": np.asarray([0.0, 100.0]),

@@ -10,6 +10,7 @@ uvicorn[standard]==0.37.0
 numpy==2.4.6
 scipy==1.17.1
 h5py==3.16.0
+matplotlib==3.11.1
 
 # NetCDF / ocean environmental data
 netCDF4==1.7.4

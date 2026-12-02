@@ -20,12 +20,18 @@ from .analyse_2d_tl_rd import handle as handle_analyse_2d_tl
 from .analyse_3d_rt_rd_dynamic import handle as handle_analyse_3d_rt_dynamic
 from .analyse_3d_tl_rd import handle as handle_analyse_3d_tl
 from .analyse_env_noise import handle as handle_environment_noise
+from .analyse_arctic_mixed_layer import handle as handle_arctic_mixed_layer
+from .analyse_mesoscale_eddy import handle as handle_mesoscale_eddy
+from .analyse_ocean_front import handle as handle_ocean_front
+from .analyse_sound_layer import handle as handle_sound_layer
+from .waveguide import handle as handle_waveguide
 from .analyse_forecast_environment_noise import handle as handle_forecast_environment_noise
 from .analyse_regional_forecast_environment_noise import handle as handle_regional_forecast_environment_noise
 from .get_dataset_list import handle as handle_dataset_list
 from .get_dataset_time_list import handle as handle_dataset_time_list
 from .get_env_data_region import handle as handle_env_data_region
 from .get_env_data_route import handle as handle_env_data_route
+from .get_env_data_station import handle as handle_env_data_station
 from .get_realtime_ais import handle as handle_realtime_ais
 from .get_regional_weather_forecast import handle as handle_regional_weather_forecast
 from .get_regional_ocean_current import handle as handle_regional_ocean_current
@@ -136,9 +142,15 @@ PORTAL_HANDLERS: dict[str, PortalHandler] = {
     "AnalyseIceRam3DTLRD": handle_ice_ram_3d_tl,
     "GetEnvDataRoute": handle_env_data_route,
     "GetEnvDataRegion": handle_env_data_region,
+    "GetEnvDataStation": handle_env_data_station,
+    "AnalyseOceanFront": handle_ocean_front,
+    "AnalysePetEddy": handle_mesoscale_eddy,
     "GetEnvDataSourceList": handle_dataset_list,
     "FetchTimeToList": handle_dataset_time_list,
     "AnalyseEnvironmentNoise": handle_environment_noise,
+    "AnalyseArcticMixedLayer": handle_arctic_mixed_layer,
+    "AnalyseSoundLayer": handle_sound_layer,
+    "AnalyseWaveguide": handle_waveguide,
     "GetWeatherForecast": handle_weather_forecast,
     "GetRealtimeAIS": handle_realtime_ais,
     "AnalyseForecastEnvironmentNoise": handle_forecast_environment_noise,
