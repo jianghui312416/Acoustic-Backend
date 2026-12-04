@@ -499,6 +499,82 @@ class HycomNcssReader:
             "requested_time": _display_time(self._requested),
         }
 
+    def read_profile_region(
+        self, tag: str, west: float, south: float, east: float, north: float
+    ) -> dict[str, Any]:
+        """分片下载任意大小的规则区域并合并为一个 HYCOM 原生网格。
+
+        单次 NCSS 请求仍遵守配置的安全跨度；这个入口专供环境区域查询，
+        不改变声场仿真继续使用的 ``read_profile_cube`` 单次区域保护。
+        """
+        bounds = np.asarray([west, south, east, north], dtype=np.float64)
+        if not np.all(np.isfinite(bounds)) or not west < east or not south < north:
+            raise HycomServiceError("HYCOM 区域边界必须是递增的有限数。")
+        maximum_span = max(0.5, float(self._options.get("max_request_span_degrees", 12.0)))
+        margin = max(0.01, float(self._options.get("request_margin_degrees", 0.10)))
+        core_span = maximum_span - 2.0 * margin - 1.0e-6
+        if core_span <= 0.0:
+            raise HycomServiceError("HYCOM 单次区域上限必须大于两倍请求边距。")
+
+        def axis_tiles(start: float, stop: float) -> list[tuple[float, float]]:
+            count = max(1, int(np.ceil((stop - start) / core_span)))
+            edges = np.linspace(start, stop, count + 1, dtype=np.float64)
+            return [(float(edges[index]), float(edges[index + 1])) for index in range(count)]
+
+        cubes: list[dict[str, Any]] = []
+        for tile_south, tile_north in axis_tiles(south, north):
+            for tile_west, tile_east in axis_tiles(west, east):
+                cubes.append(self.read_profile_cube(
+                    tag,
+                    np.asarray([tile_west, tile_east], dtype=np.float64),
+                    np.asarray([tile_south, tile_north], dtype=np.float64),
+                ))
+        if len(cubes) == 1:
+            return cubes[0]
+
+        depth = np.asarray(cubes[0]["depth"], dtype=np.float64)
+        for cube in cubes[1:]:
+            tile_depth = np.asarray(cube["depth"], dtype=np.float64)
+            if depth.shape != tile_depth.shape or not np.allclose(depth, tile_depth, equal_nan=True):
+                raise HycomServiceError("HYCOM 区域分片的深度轴不一致。")
+        lat = np.asarray(sorted({
+            round(float(value), 8) for cube in cubes for value in np.asarray(cube["lat"]).ravel()
+            if south - 1.0e-8 <= float(value) <= north + 1.0e-8
+        }), dtype=np.float64)
+        lon = np.asarray(sorted({
+            round(float(value), 8) for cube in cubes for value in np.asarray(cube["lon"]).ravel()
+            if west - 1.0e-8 <= float(value) <= east + 1.0e-8
+        }), dtype=np.float64)
+        if not lat.size or not lon.size:
+            raise HycomServiceError("HYCOM 区域分片合并后没有有效网格。")
+        lat_index = {round(float(value), 8): index for index, value in enumerate(lat)}
+        lon_index = {round(float(value), 8): index for index, value in enumerate(lon)}
+        values = np.full((len(depth), len(lat), len(lon)), np.nan, dtype=np.float64)
+        depth_index = np.arange(len(depth))
+        for cube in cubes:
+            tile_lat = np.asarray(cube["lat"], dtype=np.float64)
+            tile_lon = np.asarray(cube["lon"], dtype=np.float64)
+            row_source = [index for index, value in enumerate(tile_lat) if round(float(value), 8) in lat_index]
+            col_source = [index for index, value in enumerate(tile_lon) if round(float(value), 8) in lon_index]
+            if not row_source or not col_source:
+                continue
+            rows = np.asarray([lat_index[round(float(tile_lat[index]), 8)] for index in row_source])
+            cols = np.asarray([lon_index[round(float(tile_lon[index]), 8)] for index in col_source])
+            tile_values = np.asarray(cube["values"], dtype=np.float64)[
+                np.ix_(depth_index, np.asarray(row_source), np.asarray(col_source))
+            ]
+            values[np.ix_(depth_index, rows, cols)] = tile_values
+        return {
+            **{key: value for key, value in cubes[0].items() if key not in {"lat", "lon", "values", "query_lon"}},
+            "depth": depth,
+            "lat": lat,
+            "lon": lon,
+            "values": values,
+            "query_lon": np.asarray([west, east], dtype=np.float64),
+            "centre_lon": (west + east) * 0.5,
+            "tile_count": len(cubes),
+        }
+
     def prefetch_profile_cube(
         self, tag: str, query_lon: np.ndarray, query_lat: np.ndarray
     ) -> None:

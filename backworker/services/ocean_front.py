@@ -42,16 +42,11 @@ def _odd_pixels(degrees: float, resolution: float) -> int:
 
 
 def _shift2(values: np.ndarray, row_offset: int, col_offset: int) -> np.ndarray:
+    """平移二维场，边缘使用最近像元延拓，避免矩形外缘产生零值伪影。"""
     height, width = values.shape
-    result = np.full((height, width), np.nan, dtype=np.float64)
-    source_row0, source_row1 = max(0, row_offset), min(height, height + row_offset)
-    source_col0, source_col1 = max(0, col_offset), min(width, width + col_offset)
-    target_row0, target_col0 = max(0, -row_offset), max(0, -col_offset)
-    result[
-        target_row0:target_row0 + source_row1 - source_row0,
-        target_col0:target_col0 + source_col1 - source_col0,
-    ] = values[source_row0:source_row1, source_col0:source_col1]
-    return result
+    rows = np.clip(np.arange(height) + int(row_offset), 0, height - 1)
+    cols = np.clip(np.arange(width) + int(col_offset), 0, width - 1)
+    return np.asarray(values, dtype=np.float64)[np.ix_(rows, cols)]
 
 
 def _remove_small_objects(binary: np.ndarray, minimum_size: int) -> np.ndarray:
@@ -253,7 +248,14 @@ def detect_fronts(
             large_missing,
             structure=np.ones((2 * sobel_half + 1, 2 * sobel_half + 1), dtype=bool),
         )
-    allowed = valid & ~missing_buffer
+    # 子集边缘没有框外邻域，不能把数据截断边界误识别成海洋锋轴线。
+    boundary_safe = np.ones_like(valid, dtype=bool)
+    edge_guard = max(1, sobel_half)
+    boundary_safe[:edge_guard, :] = False
+    boundary_safe[-edge_guard:, :] = False
+    boundary_safe[:, :edge_guard] = False
+    boundary_safe[:, -edge_guard:] = False
+    allowed = valid & ~missing_buffer & boundary_safe
     zone &= allowed
     zone = _fill_small_holes(zone, resolution, cfg.min_zone_size_deg, allowed)
 

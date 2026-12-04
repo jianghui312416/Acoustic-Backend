@@ -3040,19 +3040,29 @@ def _env_read_query_profiles(
     time_value,
     target_depth=None,
     data_source="HYCOM",
+    allow_large_region=False,
 ):
     """温盐/声速走 HYCOM；底质可按 DATA_CATALOG 开关读本地文件。"""
     lon_arr = np.asarray(lon, dtype=np.float64)
     lat_arr = np.asarray(lat, dtype=np.float64)
     if data_type == "DT_ENV_SOUND":
-        return _env_read_profiles(
-            lon_arr,
-            lat_arr,
-            data_type,
-            time_value,
-            target_depth=target_depth,
-            data_source=hycom_service.HYCOM_DATA_SOURCE,
+        temp_depth, temperature = _env_read_query_profiles(
+            lon_arr, lat_arr, "DT_ENV_TEMP", time_value,
+            target_depth=target_depth, data_source=data_source,
+            allow_large_region=allow_large_region,
         )
+        sound_depth = np.asarray(temp_depth, dtype=np.float64)
+        _, salinity = _env_read_query_profiles(
+            lon_arr, lat_arr, "DT_ENV_SALT", time_value,
+            target_depth=sound_depth, data_source=data_source,
+            allow_large_region=allow_large_region,
+        )
+        values = bellhop_runner._mackenzie_sound_speed(
+            np.asarray(temperature, dtype=np.float64),
+            np.asarray(salinity, dtype=np.float64),
+            sound_depth[:, None],
+        )
+        return sound_depth, values
     kind_by_data_type = {
         "DT_ENV_TEMP": "temperature",
         "DT_ENV_SALT": "salinity",
@@ -3113,7 +3123,15 @@ def _env_read_query_profiles(
                 if data_type == "DT_ENV_ICE_THICKNESS"
                 else data_type
             )
-            cube = reader.read_profile_cube(tag, lon_arr, lat_arr)
+            read_region = getattr(reader, "read_profile_region", None)
+            if allow_large_region and callable(read_region):
+                cube = read_region(
+                    tag,
+                    float(np.min(lon_arr)), float(np.min(lat_arr)),
+                    float(np.max(lon_arr)), float(np.max(lat_arr)),
+                )
+            else:
+                cube = reader.read_profile_cube(tag, lon_arr, lat_arr)
         source_depth = np.asarray(cube.get("depth", []), dtype=np.float64).ravel()
         source_depth = source_depth[np.isfinite(source_depth)]
         if not source_depth.size:
@@ -3309,6 +3327,7 @@ def _build_env_region_response(request_payload):
         lon_grid.ravel(), lat_grid.ravel(),
         request_payload["dataType"], request_payload["time"], target_depth,
         data_source=request_payload["dataSource"],
+        allow_large_region=True,
     )
     grid = values[0].reshape(row, col)
     invalid_locations = _env_invalid_location_mask(

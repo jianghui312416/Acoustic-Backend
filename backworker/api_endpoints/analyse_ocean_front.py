@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -165,7 +166,16 @@ def _read_native_cube(core: Any, request: Mapping[str, Any], kind: str) -> dict[
     )
     try:
         tag = reader.temperature_tag if kind == "temperature" else reader.salinity_tag
-        cube = reader.read_profile_cube(tag, query_lon, query_lat)
+        read_region = getattr(reader, "read_profile_region", None)
+        cube = (
+            read_region(
+                tag,
+                request["bottomLeftX"], request["bottomLeftY"],
+                request["topRightX"], request["topRightY"],
+            )
+            if callable(read_region)
+            else reader.read_profile_cube(tag, query_lon, query_lat)
+        )
         return {
             "depth": np.array(cube["depth"], dtype=np.float64, copy=True),
             "lat": np.array(cube["lat"], dtype=np.float64, copy=True),
@@ -236,9 +246,15 @@ def _load_surface_field(
         raise core.PortalRequestError(f"海洋表层数据读取失败：{exc}") from exc
 
     if field.size > MAX_GRID_CELLS:
-        raise core.PortalRequestError(
-            f"查询区域包含 {field.size} 个网格，超过接口上限 {MAX_GRID_CELLS}；请缩小范围。"
-        )
+        # 大范围框选不拒绝；只降低分析网格密度，避免 SWTA 中间数组占用过多内存。
+        scale = math.sqrt(MAX_GRID_CELLS / float(field.size))
+        target_rows = max(3, int(field.shape[0] * scale))
+        target_cols = max(3, int(field.shape[1] * scale))
+        row_index = np.unique(np.rint(np.linspace(0, field.shape[0] - 1, target_rows)).astype(np.int64))
+        col_index = np.unique(np.rint(np.linspace(0, field.shape[1] - 1, target_cols)).astype(np.int64))
+        field = field[np.ix_(row_index, col_index)]
+        latitude = latitude[row_index]
+        longitude = longitude[col_index]
     if np.count_nonzero(np.isfinite(field)) < 9:
         raise core.PortalRequestError("查询区域没有足够的有效海洋表层数据。")
     return field, longitude, latitude
