@@ -641,6 +641,44 @@ def _environment_from_profiles(
     }
 
 
+def _environment_from_custom_ssp(
+    custom_ssp: Sequence[Mapping[str, Any]],
+    grid_shape: Tuple[int, int],
+) -> Dict[str, Any]:
+    """把用户 SSP 构造成水平一致的三维声速场，不读取 HYCOM 温盐。"""
+    if not custom_ssp or len(custom_ssp) < 2:
+        raise ValueError("自定义 SSP 至少需要两个采样点。")
+    depth = np.asarray([point["depth"] for point in custom_ssp], dtype=np.float64)
+    speed = np.asarray([point["speed"] for point in custom_ssp], dtype=np.float64)
+    if (
+        depth.ndim != 1
+        or speed.shape != depth.shape
+        or np.any(~np.isfinite(depth))
+        or np.any(depth < 0.0)
+        or np.any(np.diff(depth) <= 0.0)
+    ):
+        raise ValueError("自定义 SSP 深度必须是非负、有限且严格递增的数值。")
+    if np.any(~np.isfinite(speed)) or np.any(speed <= 0.0):
+        raise ValueError("自定义 SSP 声速必须是正的有限数值。")
+    if depth[0] > 0.0:
+        depth = np.concatenate((np.asarray([0.0]), depth))
+        speed = np.concatenate((np.asarray([speed[0]]), speed))
+
+    ny, nx = grid_shape
+    sound_speed = np.broadcast_to(speed[:, None, None], (len(depth), ny, nx)).copy()
+    empty = np.full(sound_speed.shape, np.nan, dtype=np.float64)
+    horizontal_empty = np.full((ny, nx), np.nan, dtype=np.float64)
+    return {
+        "depth_m": depth,
+        "sound_speed_mps": sound_speed,
+        "temperature_c": empty.copy(),
+        "salinity": empty,
+        "thermocline_depth_m": horizontal_empty.copy(),
+        "thermocline_gradient_c_per_m": horizontal_empty,
+        "custom_ssp_applied": True,
+    }
+
+
 def _extend_sound_speed_to_bathymetry(
     environment: Mapping[str, Any],
     bathymetry: Mapping[str, Any],
@@ -1102,6 +1140,7 @@ class SharedSourceEnvironment:
         bottom_geoacoustics: Mapping[str, Any],
         slices: Sequence[slice],
         *,
+        custom_ssp: Any = None,
         wave_model: str = "file",
         sea_state: Any = None,
         wave_seed: Any = None,
@@ -1120,6 +1159,7 @@ class SharedSourceEnvironment:
         self.wave_model = str(wave_model)
         self.sea_state = sea_state
         self.wave_seed = wave_seed
+        self.custom_ssp = custom_ssp
         self.bottom_geo_mode = str(bottom_geoacoustics["mode"])
         self.bottom_geo_source = str(bottom_geoacoustics["source"])
         self.bottom_geo_interpolation = str(bottom_geoacoustics.get("interpolation", "linear"))
@@ -1131,8 +1171,8 @@ class SharedSourceEnvironment:
         }
         self.slices = list(slices)
         self.point_count = int(len(elevation))
-        self.temperature_cell_count = int(temp_profiles.shape[1])
-        self.salinity_cell_count = int(salt_profiles.shape[1])
+        self.temperature_cell_count = 0 if custom_ssp else int(temp_profiles.shape[1])
+        self.salinity_cell_count = 0 if custom_ssp else int(salt_profiles.shape[1])
 
     def for_source(
         self, source_index: int, grid: Dict[str, Any], source_depth_m: float
@@ -1140,9 +1180,12 @@ class SharedSourceEnvironment:
         """提取单个声源对应的环境、地形、海面和海底数据。"""
         point_slice = self.slices[source_index]
         shape = grid["lat"].shape
-        temperature = self.temp_profiles[:, self.temp_inverse[point_slice]]
-        salinity = self.salt_profiles[:, self.salt_inverse[point_slice]]
-        environment = _environment_from_profiles(temperature, salinity, self.depth, shape)
+        if self.custom_ssp:
+            environment = _environment_from_custom_ssp(self.custom_ssp, shape)
+        else:
+            temperature = self.temp_profiles[:, self.temp_inverse[point_slice]]
+            salinity = self.salt_profiles[:, self.salt_inverse[point_slice]]
+            environment = _environment_from_profiles(temperature, salinity, self.depth, shape)
         elevation = self.elevation[point_slice].reshape(shape)
         bathymetry = _bathymetry_from_elevation(
             elevation, float(self.centre_elevation[source_index]), source_depth_m
@@ -1205,21 +1248,30 @@ def _prepare_shared_source_environment(
     all_lon = np.concatenate(all_lon_parts)
     all_lat = np.concatenate(all_lat_parts)
 
-    temp_cube = data.read_hycom_cube("temperature", ["water_temp", "temperature", "thetao"], all_lon, all_lat)
-    salt_cube = data.read_hycom_cube("salinity", ["salinity", "so"], all_lon, all_lat)
-    configured_depth = np.asarray(depth_grid_m, dtype=np.float64)
-    if configured_depth.ndim != 1 or len(configured_depth) < 4 or np.any(np.diff(configured_depth) <= 0.0):
-        raise ValueError("DEPTH_GRID_M 必须是至少含 4 个严格递增深度的数组")
-    max_depth = min(
-        float(np.nanmax(temp_cube["depth"])),
-        float(np.nanmax(salt_cube["depth"])),
-        float(configured_depth[-1]),
-    )
-    depth = configured_depth[configured_depth <= max_depth]
-    if len(depth) < 4:
-        raise ValueError("HYCOM 有效深度层不足，无法构建三维声速场")
-    temp_profiles, temp_inverse = _profile_cell_cache(temp_cube, depth, all_lon, all_lat)
-    salt_profiles, salt_inverse = _profile_cell_cache(salt_cube, depth, all_lon, all_lat)
+    custom_ssp = settings.get("custom_ssp")
+    if custom_ssp:
+        custom_environment = _environment_from_custom_ssp(custom_ssp, (1, 1))
+        depth = np.asarray(custom_environment["depth_m"], dtype=np.float64)
+        temp_profiles = np.full((len(depth), 1), np.nan, dtype=np.float64)
+        salt_profiles = np.full((len(depth), 1), np.nan, dtype=np.float64)
+        temp_inverse = np.zeros(all_lon.size, dtype=np.int64)
+        salt_inverse = np.zeros(all_lon.size, dtype=np.int64)
+    else:
+        temp_cube = data.read_hycom_cube("temperature", ["water_temp", "temperature", "thetao"], all_lon, all_lat)
+        salt_cube = data.read_hycom_cube("salinity", ["salinity", "so"], all_lon, all_lat)
+        configured_depth = np.asarray(depth_grid_m, dtype=np.float64)
+        if configured_depth.ndim != 1 or len(configured_depth) < 4 or np.any(np.diff(configured_depth) <= 0.0):
+            raise ValueError("DEPTH_GRID_M 必须是至少含 4 个严格递增深度的数组")
+        max_depth = min(
+            float(np.nanmax(temp_cube["depth"])),
+            float(np.nanmax(salt_cube["depth"])),
+            float(configured_depth[-1]),
+        )
+        depth = configured_depth[configured_depth <= max_depth]
+        if len(depth) < 4:
+            raise ValueError("HYCOM 有效深度层不足，无法构建三维声速场")
+        temp_profiles, temp_inverse = _profile_cell_cache(temp_cube, depth, all_lon, all_lat)
+        salt_profiles, salt_inverse = _profile_cell_cache(salt_cube, depth, all_lon, all_lat)
 
     elevation = topo.sample(all_lon, all_lat).ravel()
     centre_lon = np.asarray([grid["source_lon"] for grid in grids], dtype=np.float64)
@@ -1245,6 +1297,7 @@ def _prepare_shared_source_environment(
     return SharedSourceEnvironment(
         depth, temp_profiles, temp_inverse, salt_profiles, salt_inverse,
         elevation, centre_elevation, hs, tp, direction, bottom_geoacoustics, slices,
+        custom_ssp=custom_ssp,
         wave_model=wave_model,
         sea_state=sea_state,
         wave_seed=wave_seed,
@@ -2415,7 +2468,7 @@ class _DataAccess:
         """返回任务清单中使用的海底声学数据来源。"""
         return self._bottom_geo_source
 
-    def validate(self) -> None:
+    def validate(self, *, include_profiles: bool = True) -> None:
         """检查所有启用的本地环境数据文件是否存在。"""
         bottom_geo_file = (
             self._bottom_geo_file
@@ -2423,8 +2476,8 @@ class _DataAccess:
             else None
         )
         for path, label in (
-            (self._temp_file if self._modes["temperature"] == "file" else None, "HYCOM temperature"),
-            (self._salt_file if self._modes["salinity"] == "file" else None, "HYCOM salinity"),
+            (self._temp_file if include_profiles and self._modes["temperature"] == "file" else None, "HYCOM temperature"),
+            (self._salt_file if include_profiles and self._modes["salinity"] == "file" else None, "HYCOM salinity"),
             (bottom_geo_file, "bottom geoacoustics"),
         ):
             if path is not None and not os.path.isfile(path):

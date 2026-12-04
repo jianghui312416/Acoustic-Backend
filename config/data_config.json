@@ -58,7 +58,7 @@
   },
   "DATA_SOURCES": {
     "temperature": {
-      "mode": "file",
+      "mode": "hycom",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_t3z.nc",
       "files": {
             },
@@ -67,7 +67,7 @@
       "api1_data_type": "DT_ENV_TEMP"
     },
     "salinity": {
-      "mode": "file",
+      "mode": "hycom",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_s3z.nc",
       "files": {
              },
@@ -106,7 +106,7 @@
       "api1_data_type": "DT_ENV_TOPOGRAPHY"
     },
     "ice": {
-      "mode": "file",
+      "mode": "hycom",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_ice.nc",
       "files": {
              },
@@ -129,6 +129,7 @@
     }
   },
   "DATA_SERVICES": {
+    "file":{},
     "hycom": {
       "type": "hycom_ncss",
       "latest_opendap_url": "https://tds.hycom.org/thredds/dodsC/GLBy0.08/latest",

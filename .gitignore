@@ -16,3 +16,5 @@ tests/
 tests/*
 !tests/test_workspace_api.py
 !tests/test_grid_waymark.py
+!tests/test_custom_ssp_environment.py
+.tmp/

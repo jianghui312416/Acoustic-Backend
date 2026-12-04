@@ -2,7 +2,17 @@
 后端服务 — 接收参数、执行计算、提供文件下载
 启动: uvicorn backworker.backend_worker:app --host 0.0.0.0 --port 8888
 """
-import os, json, uuid, time, threading, io, zipfile, math, re, queue, asyncio, shutil, logging
+import os, json, uuid, time, threading, io, zipfile, math, re, queue, asyncio, shutil, logging, tempfile
+
+# 声场求解会由 netCDF4、SciPy、HYCOM 下载器及模型子进程创建临时文件。
+# Windows 系统 TEMP 可能因服务账户权限、沙箱或目录状态不可用；统一使用项目盘
+# 内的专用目录，并让后续启动的 Bellhop / Kraken / RAM 子进程继承该设置。
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_RUNTIME_TEMP_DIR = os.path.join(_PROJECT_ROOT, ".tmp", "runtime")
+os.makedirs(_RUNTIME_TEMP_DIR, exist_ok=True)
+for _temp_env_name in ("TEMP", "TMP", "TMPDIR"):
+    os.environ[_temp_env_name] = _RUNTIME_TEMP_DIR
+tempfile.tempdir = _RUNTIME_TEMP_DIR
 from decimal import Decimal
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Mapping, Sequence
@@ -39,7 +49,7 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
 BASE = os.path.dirname(os.path.abspath(__file__)) # 当前文件的绝对路径
-PROJECT = os.path.dirname(BASE) # 项目根目录
+PROJECT = _PROJECT_ROOT # 项目根目录
 CONFIG_FILE = os.path.join(PROJECT, "config")
 
 
@@ -225,7 +235,7 @@ PORTAL_INVALID_TL_DB = 200.0
 PORTAL_COMMON_REQUEST_FIELDS = {
     "coordX", "coordY", "dataSource", "dataType", "time", "timeRes",
     "rdataSource", "rtime", "srcDepth", "range", "maxFreq", "minFreq",
-    "grazingAngle", "beamWidth", "isWaterChanged", "receiverDepthMax",
+    "grazingAngle", "beamWidth", "isWaterChanged", "receiverDepthMax", "customSSP",
 }
 PORTAL_2D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({"azimuth", "rtimeRes", "seaState", "coherent"})
 PORTAL_2D_RAY_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union(
@@ -242,7 +252,7 @@ PORTAL_NATIVE_3D_RAY_REQUEST_FIELDS = {
 PORTAL_ICE_COMMON_REQUEST_FIELDS = {
     "coordX", "coordY", "dataSource", "dataType", "time", "timeRes",
     "rdataSource", "rtime", "rtimeRes", "srcDepth", "range", "maxFreq", "minFreq",
-    "isWaterChanged", "receiverDepthMax",
+    "isWaterChanged", "receiverDepthMax", "customSSP",
 }
 PORTAL_ICE_2D_TL_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"azimuth", "seaState", "coherent"})
 PORTAL_ICE_2D_RAY_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"azimuth", "lineCount", "rtimeRes"})
@@ -310,7 +320,7 @@ _PORTAL_COMMON_EXAMPLE = {
     "beamWidth": 180,
     "seaState": 0,
     "coherent": False,
-    "isWaterChanged": True,
+    "isWaterChanged": False,
 }
 
 
@@ -1003,6 +1013,33 @@ def _api_bool(data, names, default):
     return bool(default)
 
 
+def _api_custom_ssp(data):
+    """校验可选的自定义声速剖面，返回严格递增的深度/声速数组。"""
+    raw = data.get("customSSP")
+    if raw in (None, ""):
+        return None
+    if not isinstance(raw, list) or len(raw) < 2:
+        raise PortalRequestError("自定义声速剖面 customSSP 至少需要两个采样点。")
+    points = []
+    for index, item in enumerate(raw, 1):
+        if not isinstance(item, Mapping):
+            raise PortalRequestError(f"customSSP 第 {index} 项必须包含 depth 和 speed。")
+        try:
+            depth = float(item.get("depth"))
+            speed = float(item.get("speed"))
+        except (TypeError, ValueError) as exc:
+            raise PortalRequestError(f"customSSP 第 {index} 项必须是数值。") from exc
+        if not math.isfinite(depth) or depth < 0.0:
+            raise PortalRequestError(f"customSSP 第 {index} 项深度无效。")
+        if not math.isfinite(speed) or speed <= 0.0:
+            raise PortalRequestError(f"customSSP 第 {index} 项声速无效。")
+        points.append({"depth": depth, "speed": speed})
+    points.sort(key=lambda point: point["depth"])
+    if any(points[index]["depth"] <= points[index - 1]["depth"] for index in range(1, len(points))):
+        raise PortalRequestError("customSSP 深度必须唯一且严格递增。")
+    return points
+
+
 def _normalise_lon(lon):
     # 将经度归一化到 -180 到 180 度范围内，避免跨越国际日期变更线时出现异常。
     return (float(lon) + 180.0) % 360.0 - 180.0
@@ -1441,7 +1478,8 @@ def _portal_base_params(data, row, col, acoustic_model="bellhop"):
     if sea_state < 0 or sea_state > 9:
         raise PortalRequestError("海况 seaState 必须位于 0 到 9。")
     coherent = _api_bool(data, ("coherent",), _portal_default("coherent", False))
-    is_water_changed = _api_bool(data, ("isWaterChanged",), _portal_default("isWaterChanged", True))
+    is_water_changed = _api_bool(data, ("isWaterChanged",), _portal_default("isWaterChanged", False))
+    custom_ssp = _api_custom_ssp(data)
     # 门户接口不再从请求体选择模型；具体求解器由 Plugin/SN 对应的处理器固定。
     acoustic_model = acoustic_model_dispatcher.normalise_acoustic_model(acoustic_model)
     receiver_depth_max = _api_float(
@@ -1482,6 +1520,7 @@ def _portal_base_params(data, row, col, acoustic_model="bellhop"):
         "sea_state": sea_state,
         "coherent": coherent,
         "is_water_changed": is_water_changed,
+        "custom_ssp": custom_ssp,
         "acoustic_model": acoustic_model,
         "portal_request": {
             "coordX": source_lon,
@@ -1502,6 +1541,7 @@ def _portal_base_params(data, row, col, acoustic_model="bellhop"):
             "seaState": sea_state,
             "coherent": coherent,
             "isWaterChanged": is_water_changed,
+            **({"customSSP": custom_ssp} if custom_ssp else {}),
         },
     })
     return params

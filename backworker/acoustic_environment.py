@@ -221,6 +221,7 @@ def environment_settings(params: Mapping[str, Any], config: Mapping[str, Any]) -
         "depth_guard_m": depth_guard_m,
         "depth_grid_m": depth_grid,
         "ssp_mode": ssp_mode,
+        "custom_ssp": params.get("custom_ssp"),
         "bottom_fixed": bottom_fixed,
         "bottom_fixed_source": "ACOUSTIC_ENVIRONMENT.BOTTOM fixed values",
         "bottom_geo_mode": f"{source_mode}_long" if bottom_geo_enabled else "fixed",
@@ -374,12 +375,9 @@ class PreparedAcousticEnvironment:
                 count,
                 extra_range_km=float(extra_range_km),
             )
-            sections.append(
-                apply_ssp_mode(
-                    section,
-                    self.settings["ssp_mode"],
-                )
-            )
+            if not context["environment"].get("custom_ssp_applied"):
+                section = apply_custom_ssp(section, self.settings.get("custom_ssp"))
+            sections.append(apply_ssp_mode(section, self.settings["ssp_mode"]))
         return sections
 
 
@@ -475,6 +473,7 @@ def sample_2d_slice(
         values[~np.isfinite(values)] = fallback
     return {
         "bearing_deg": float(bearing_deg),
+        "depth_m": np.asarray(environment["depth_m"], dtype=np.float64),
         "range_km": ranges,
         "x_km": x,
         "y_km": y,
@@ -508,6 +507,27 @@ def apply_ssp_mode(section: Dict[str, Any], ssp_mode: str) -> Dict[str, Any]:
     return fixed_section
 
 
+def apply_custom_ssp(section: Dict[str, Any], custom_ssp: Any) -> Dict[str, Any]:
+    """将用户剖面插值到模型深度轴，并在整条距离剖面上复用。"""
+    if not custom_ssp:
+        return section
+    depths = np.asarray([point["depth"] for point in custom_ssp], dtype=np.float64)
+    speeds = np.asarray([point["speed"] for point in custom_ssp], dtype=np.float64)
+    model_speed = np.asarray(section["sound_speed_mps"], dtype=np.float64)
+    if model_speed.ndim != 2:
+        raise ValueError("自定义 SSP 需要二维 (depth, range) 声速网格。")
+    # 公共环境声速网格与配置深度轴一一对应。
+    model_depths = np.asarray(section.get("depth_m", []), dtype=np.float64)
+    if model_depths.size != model_speed.shape[0]:
+        # section 当前不携带深度轴时，以自定义剖面覆盖其有效层数。
+        model_depths = np.linspace(depths[0], depths[-1], model_speed.shape[0])
+    interpolated = np.interp(model_depths, depths, speeds, left=speeds[0], right=speeds[-1])
+    custom_section = dict(section)
+    custom_section["sound_speed_mps"] = np.repeat(interpolated[:, None], model_speed.shape[1], axis=1)
+    custom_section["custom_ssp"] = {"depth_m": depths, "sound_speed_mps": speeds}
+    return custom_section
+
+
 def acquire(
     params: Dict[str, Any],
     config: Mapping[str, Any],
@@ -529,9 +549,10 @@ def acquire(
     source_grids = source.build_source_grids(points, params, settings)
     data_access = source.open_data_access(params, config)
     try:
-        data_access.validate()
+        use_custom_ssp = bool(settings.get("custom_ssp"))
+        data_access.validate(include_profiles=not use_custom_ssp)
         prefetch = getattr(source, "prefetch_environment", None)
-        if callable(prefetch):
+        if callable(prefetch) and not use_custom_ssp:
             prefetch(data_access, source_grids)
 
         # The shared lock now covers only local native-library access and the
