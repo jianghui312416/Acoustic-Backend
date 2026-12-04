@@ -47,16 +47,13 @@ def _normalise_request(data: Mapping[str, Any], core: Any) -> dict[str, Any]:
         raise core.PortalRequestError(
             f"{PLUGIN_NAME}.Request 缺少必填字段：{', '.join(missing)}。"
         )
-    bottom_left_x, bottom_left_y = core._env_lon_lat(
+    bottom_left_x, bottom_left_y = core._env_region_lon_lat(
         data, ("bottomLeftX",), ("bottomLeftY",), "左下角"
     )
-    top_right_x, top_right_y = core._env_lon_lat(
+    top_right_x, top_right_y = core._env_region_lon_lat(
         data, ("topRightX",), ("topRightY",), "右上角"
     )
-    if top_right_x <= bottom_left_x:
-        raise core.PortalRequestError(
-            "区域经度必须满足 bottomLeftX < topRightX，暂不支持跨日期变更线。"
-        )
+    bottom_left_x, top_right_x = core._env_region_west_east(bottom_left_x, top_right_x)
     if top_right_y <= bottom_left_y:
         raise core.PortalRequestError("区域纬度必须满足 bottomLeftY < topRightY。")
     if top_right_x - bottom_left_x < 1.0 or top_right_y - bottom_left_y < 1.0:

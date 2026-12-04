@@ -1323,7 +1323,8 @@ def _write_vector(handle, values: np.ndarray, slash: bool = False) -> None:
 def _bearing_angles(params: Mapping[str, Any]) -> np.ndarray:
     """返回网页表单请求的去重二维剖面方位角。"""
     calculation_mode = _lower_text(params.get("calculation_mode"), "3d")
-    minimum_count = 1 if calculation_mode == "2d" else 3
+    # 专用余量切面用两个互为 180° 的径向剖面拼成一张完整竖直切面。
+    minimum_count = 1 if calculation_mode == "2d" else 2
     count = max(minimum_count, int(round(float(params["section_count"]))))
     start = float(params["beta_min"])
     stop = float(params["beta_max"])

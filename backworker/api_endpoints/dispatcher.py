@@ -55,24 +55,28 @@ from .registry import PORTAL_PLUGIN_SN_MAP
 
 PortalHandler = Callable[[Any], Any]
 
-# NetCDF4/HDF5 的 Windows 原生库不能安全地在线程间共享。声场任务固定交给
-# 最多四个 spawn 子进程；每个进程拥有独立的原生库状态。
+# 普通声场沿用 4 进程 × 4 方位线程；只有信号余量 1 海里加密切面进入专用
+# 8 进程 × 2 方位线程池。两个池共享同一把 NetCDF/HDF5 读取锁。
 ACOUSTIC_PROCESS_COUNT = 4
 ACOUSTIC_BEARING_THREADS_PER_PROCESS = 4
 ACOUSTIC_GLOBAL_BEARING_LIMIT = (
     ACOUSTIC_PROCESS_COUNT * ACOUSTIC_BEARING_THREADS_PER_PROCESS
 )
+SIGNAL_EXCESS_SLICE_PROCESS_COUNT = 8
+SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS = 2
+SIGNAL_EXCESS_SLICE_EXECUTION_PROFILE = "signal-excess-slice"
 _ACOUSTIC_PLUGIN_MARKERS = ("TLRD", "RTRD", "ImpulseResponse")
 # These handlers only read configuration or remote metadata.  They must not
 # queue behind a long-running NetCDF/HDF5 operation.
 _NETCDF_FREE_PLUGINS = frozenset({"GetEnvDataSourceList", "FetchTimeToList"})
 _ACOUSTIC_PROCESS_POOL: ProcessPoolExecutor | None = None
+_SIGNAL_EXCESS_SLICE_PROCESS_POOL: ProcessPoolExecutor | None = None
 _ACOUSTIC_MP_CONTEXT = multiprocessing.get_context("spawn")
 # 由父进程创建，再通过 initializer 注入所有声场 worker。不要在 worker
 # 模块导入时各自创建，否则 Windows spawn 下不会得到同一把进程锁。
 _NETCDF_READ_LOCK = _ACOUSTIC_MP_CONTEXT.RLock()
 # 主 Uvicorn 进程中的普通门户请求同样会在线程池里读取 NetCDF。
-# 安装同一把跨进程锁，使主进程和四个声场 worker 的原生库访问互斥。
+# 安装同一把跨进程锁，使主进程和两组声场 worker 的原生库访问互斥。
 netcdf_access_lock.install_process_lock(_NETCDF_READ_LOCK)
 
 
@@ -90,6 +94,22 @@ def _payload_plugin_name(payload: Any) -> str:
     if not isinstance(units, list) or not units or not isinstance(units[0], Mapping):
         return ""
     return str(units[0].get("Plugin") or "").strip()
+
+
+def _payload_execution_profile(payload: Any) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    data = payload.get("Data")
+    if not isinstance(data, Mapping):
+        return ""
+    return str(data.get("ExecutionProfile") or "").strip().lower()
+
+
+def _requires_signal_excess_slice_pool(payload: Any) -> bool:
+    return (
+        _payload_execution_profile(payload) == SIGNAL_EXCESS_SLICE_EXECUTION_PROFILE
+        and "3DTLRD" in _payload_plugin_name(payload)
+    )
 
 
 def _init_acoustic_worker(netcdf_read_lock) -> None:
@@ -110,6 +130,18 @@ def _get_acoustic_process_pool() -> ProcessPoolExecutor:
     return _ACOUSTIC_PROCESS_POOL
 
 
+def _get_signal_excess_slice_process_pool() -> ProcessPoolExecutor:
+    global _SIGNAL_EXCESS_SLICE_PROCESS_POOL
+    if _SIGNAL_EXCESS_SLICE_PROCESS_POOL is None:
+        _SIGNAL_EXCESS_SLICE_PROCESS_POOL = ProcessPoolExecutor(
+            max_workers=SIGNAL_EXCESS_SLICE_PROCESS_COUNT,
+            mp_context=_ACOUSTIC_MP_CONTEXT,
+            initializer=_init_acoustic_worker,
+            initargs=(_NETCDF_READ_LOCK,),
+        )
+    return _SIGNAL_EXCESS_SLICE_PROCESS_POOL
+
+
 def _discard_acoustic_process_pool(pool: ProcessPoolExecutor | None = None) -> None:
     global _ACOUSTIC_PROCESS_POOL
     current = _ACOUSTIC_PROCESS_POOL
@@ -119,7 +151,17 @@ def _discard_acoustic_process_pool(pool: ProcessPoolExecutor | None = None) -> N
     current.shutdown(wait=False, cancel_futures=True)
 
 
+def _discard_signal_excess_slice_process_pool(pool: ProcessPoolExecutor | None = None) -> None:
+    global _SIGNAL_EXCESS_SLICE_PROCESS_POOL
+    current = _SIGNAL_EXCESS_SLICE_PROCESS_POOL
+    if current is None or (pool is not None and current is not pool):
+        return
+    _SIGNAL_EXCESS_SLICE_PROCESS_POOL = None
+    current.shutdown(wait=False, cancel_futures=True)
+
+
 atexit.register(_discard_acoustic_process_pool)
+atexit.register(_discard_signal_excess_slice_process_pool)
 
 PORTAL_HANDLERS: dict[str, PortalHandler] = {
     "Analyse2DTLRD": handle_analyse_2d_tl,
@@ -242,19 +284,42 @@ def dispatch(payload: Any, user_id: int | None = None):
         auth_context.reset_current_user_id(context_token)
 
 
+def _dispatch_signal_excess_slice(payload: Any, user_id: int | None = None):
+    """专用池 worker 入口：仅把当前余量切面任务的方位线程数限制为 2。"""
+    from .. import backend_worker as core
+
+    # 先吸收磁盘配置更新，再施加本次专用覆盖，避免 common.handle 的热更新把 2 线程覆盖掉。
+    core._reload_config_if_changed()
+    previous = core.CONFIG.get("BEARING_THREADS_PER_SOURCE", 4)
+    core.CONFIG["BEARING_THREADS_PER_SOURCE"] = SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS
+    try:
+        return dispatch(payload, user_id)
+    finally:
+        core.CONFIG["BEARING_THREADS_PER_SOURCE"] = previous
+
+
 async def dispatch_async(payload: Any, user_id: int | None = None):
-    """声场任务进四进程池；普通门户请求继续使用轻量工作线程。"""
+    """普通声场走 4×4；余量加密切面走专用 8×2；其他请求走轻量线程。"""
     if not _requires_acoustic_process(_payload_plugin_name(payload)):
         return await asyncio.to_thread(dispatch, payload, user_id)
 
     loop = asyncio.get_running_loop()
+    signal_excess_slice = _requires_signal_excess_slice_pool(payload)
     for attempt in range(2):
-        pool = _get_acoustic_process_pool()
+        pool = (
+            _get_signal_excess_slice_process_pool()
+            if signal_excess_slice
+            else _get_acoustic_process_pool()
+        )
         try:
-            return await loop.run_in_executor(pool, dispatch, payload, user_id)
+            worker = _dispatch_signal_excess_slice if signal_excess_slice else dispatch
+            return await loop.run_in_executor(pool, worker, payload, user_id)
         except BrokenProcessPool:
             # 原生求解器异常退出只淘汰子进程池，不再带崩主后端；重建后重试一次。
-            _discard_acoustic_process_pool(pool)
+            if signal_excess_slice:
+                _discard_signal_excess_slice_process_pool(pool)
+            else:
+                _discard_acoustic_process_pool(pool)
             if attempt:
                 raise
     raise RuntimeError("声场计算进程池不可用。")

@@ -241,7 +241,9 @@ PORTAL_2D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({"azimuth", "rt
 PORTAL_2D_RAY_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union(
     {"azimuth", "lineCount", "rtimeRes", "terrainProfile"}
 )
-PORTAL_3D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({"row", "col", "sector", "seaState", "coherent"})
+PORTAL_3D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({
+    "row", "col", "sector", "azimuth", "seaState", "coherent"
+})
 PORTAL_3D_RAY_REQUEST_FIELDS = PORTAL_3D_TL_REQUEST_FIELDS.union(
     {"lineCount", "rtimeRes"}
 )
@@ -256,7 +258,9 @@ PORTAL_ICE_COMMON_REQUEST_FIELDS = {
 }
 PORTAL_ICE_2D_TL_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"azimuth", "seaState", "coherent"})
 PORTAL_ICE_2D_RAY_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"azimuth", "lineCount", "rtimeRes"})
-PORTAL_ICE_3D_TL_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"row", "col", "sector", "seaState", "coherent"})
+PORTAL_ICE_3D_TL_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({
+    "row", "col", "sector", "azimuth", "seaState", "coherent"
+})
 PORTAL_ICE_3D_RAY_REQUEST_FIELDS = PORTAL_ICE_3D_TL_REQUEST_FIELDS.union({"lineCount"})
 ENV_STATION_REQUEST_FIELDS = {
     "coordX", "coordY", "dataSource", "dataType", "time", "timeRes",
@@ -1712,8 +1716,9 @@ def _portal_3d_params(data, acoustic_model="bellhop"):
         4, "PORTAL_API.THREE_D_TRANSMISSION_LOSS.DEFAULT_SECTOR"
     )
     sector = _api_int(data, ("sector", "section_count"), default_sector, "扇面数")
-    if sector not in VALID_3D_SECTORS:
-        raise PortalRequestError("三维传播损失扇面数 sector 仅支持 4、8、12、24。")
+    if sector not in VALID_3D_SECTORS.union({2}):
+        raise PortalRequestError("三维传播损失扇面数 sector 仅支持 2、4、8、12、24。")
+    slice_azimuth = _api_float(data, ("azimuth",), 0.0, "切面起始方位") % 360.0
     coherent_was_requested = any(name in data for name in ("coherent",))
     tl_run_type = params["tl_run_type"] if coherent_was_requested else env_grid["run_type"]
     receiver_max, receiver_auto, receiver_scope = _portal_receiver_depth_settings(
@@ -1722,9 +1727,9 @@ def _portal_3d_params(data, acoustic_model="bellhop"):
     params.update({
         "calculation_mode": "3d",
         "section_count": sector,
-        "beta_min": 0.0,
-        "beta_max": 359.0,
-        "selected_section_theta_deg": 0.0,
+        "beta_min": slice_azimuth if sector == 2 else 0.0,
+        "beta_max": slice_azimuth + 180.0 if sector == 2 else 359.0,
+        "selected_section_theta_deg": slice_azimuth if sector == 2 else 0.0,
         "sound_field_view": "full_3d",
         "display_3d_rays": False,
         "receiver_depth_min_m": env_grid["rd_min_m"],
@@ -1744,6 +1749,7 @@ def _portal_3d_params(data, acoustic_model="bellhop"):
         "row": row,
         "col": col,
         "sector": sector,
+        **({"azimuth": slice_azimuth} if sector == 2 else {}),
         "NSD": env_grid["nsd"],
         "NRD": env_grid["nrd"],
         "RD_M": [env_grid["rd_min_m"], "auto" if env_grid["rd_auto_max"] else env_grid["rd_max_m"]],
@@ -2883,6 +2889,26 @@ def _env_lon_lat(data, lon_names, lat_names, label):
     return _normalise_lon(lon_raw), lat
 
 
+def _env_region_lon_lat(data, lon_names, lat_names, label):
+    """解析区域边界坐标，保留经度的展开表示以便支持跨 180° 经线。"""
+    lon_raw = _api_float(data, lon_names, None, f"{label}经度")
+    lat = _api_float(data, lat_names, None, f"{label}纬度")
+    if not -360.0 <= lon_raw <= 360.0:
+        raise PortalRequestError(f"{label}经度必须位于 -360 到 360°。")
+    if not -90.0 <= lat <= 90.0:
+        raise PortalRequestError(f"{label}纬度必须位于 -90 到 90°。")
+    return float(lon_raw), lat
+
+
+def _env_region_west_east(bottom_left_lon, top_right_lon):
+    """将区域经度整理为 west<east 的连续区间；跨 180° 时 east 会超过 180。"""
+    west = _normalise_lon(bottom_left_lon)
+    width = (float(top_right_lon) - west) % 360.0
+    if width <= 0.0:
+        raise PortalRequestError("区域经度跨度必须大于 0°。")
+    return west, west + width
+
+
 def _env_depth_axis(*source_axes):
     configured = np.asarray(CONFIG.get("DEPTH_GRID_M") or [], dtype=np.float64)
     finite_axes = [
@@ -3207,14 +3233,13 @@ def _env_invalid_location_mask(lon, lat, data_source="HYCOM", time_value=""):
 
 def _env_region_request(data):
     base = _env_base_request(data)
-    bottom_left_lon, bottom_left_lat = _env_lon_lat(
+    bottom_left_lon, bottom_left_lat = _env_region_lon_lat(
         data, ("bottomLeftX",), ("bottomLeftY",), "左下角"
     )
-    top_right_lon, top_right_lat = _env_lon_lat(
+    top_right_lon, top_right_lat = _env_region_lon_lat(
         data, ("topRightX",), ("topRightY",), "右上角"
     )
-    if top_right_lon <= bottom_left_lon:
-        raise PortalRequestError("区域经度范围必须满足 bottomLeftX < topRightX，暂不支持跨日期变更线区域。")
+    bottom_left_lon, top_right_lon = _env_region_west_east(bottom_left_lon, top_right_lon)
     if top_right_lat <= bottom_left_lat:
         raise PortalRequestError("区域纬度范围必须满足 bottomLeftY < topRightY。")
     z = _api_float(data, ("z",), None, "查询深度 z")

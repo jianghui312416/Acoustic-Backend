@@ -380,7 +380,17 @@ def load_data(
     horizontal_count = (lon_slice.stop - lon_slice.start) * (lat_slice.stop - lat_slice.start)
     stride = max(1, int(math.ceil(math.sqrt(horizontal_count / max_horizontal_points))))
     source_longitude = source_lon[lon_slice][::stride]
-    longitude = np.where(source_longitude > 180.0, source_longitude - 360.0, source_longitude)
+    # 跨 180° 的切片在源坐标轴上是连续的（0~360），保持展开经度即可；
+    # 其余情况仍换算到 -180~180，维持既有响应习惯。
+    spans_dateline = (
+        source_longitude.size >= 2
+        and float(source_longitude[0]) < 180.0 < float(source_longitude[-1])
+    )
+    longitude = (
+        source_longitude
+        if spans_dateline
+        else np.where(source_longitude > 180.0, source_longitude - 360.0, source_longitude)
+    )
     latitude = source_lat[lat_slice][::stride]
 
     ssh_values: list[np.ndarray] = []
