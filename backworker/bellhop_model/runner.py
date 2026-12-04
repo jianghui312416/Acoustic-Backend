@@ -168,11 +168,11 @@ def validate_params(params: Mapping[str, Any]) -> None:
         raise ParameterValidationError("局部网格点数至少为 3。")
     sections = _number(params.get("section_count"), math.nan)
     calculation_mode = _lower_text(params.get("calculation_mode"), "3d")
-    minimum_sections = 1 if calculation_mode == "2d" else 3
+    minimum_sections = 1 if calculation_mode == "2d" else 2
     if not math.isfinite(sections) or round(sections) < minimum_sections:
         if calculation_mode == "2d":
             raise ParameterValidationError("二维声场必须包含 1 个方位切面。")
-        raise ParameterValidationError("三维声场切面数量必须是不小于 3 的整数。")
+        raise ParameterValidationError("三维声场切面数量必须是不小于 2 的整数。")
     for key, label in [
         ("alpha_min", "仰角下限"), ("alpha_max", "仰角上限"),
         ("beta_min", "方位角下限"), ("beta_max", "方位角上限"),
