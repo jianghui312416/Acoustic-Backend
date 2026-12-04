@@ -7,6 +7,7 @@ import copy
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, Mapping
 
@@ -43,6 +44,12 @@ def normalise_acoustic_model(value: Any) -> str:
     if model not in MODEL_ALIASES:
         raise ValueError("acoustic_model 只能是 bellhop、kraken 或 ram。")
     return MODEL_ALIASES[model]
+
+
+def _bearing_thread_count(section_count: int, config: Mapping[str, Any]) -> int:
+    """普通声场最多 4 线程；余量专用 worker 的临时配置会把该值限制为 2。"""
+    configured = max(1, int(config.get("BEARING_THREADS_PER_SOURCE", 4)))
+    return max(1, min(int(section_count), configured))
 
 
 def _resolve_auto_receiver_depth_max(
@@ -627,15 +634,26 @@ def run(job_dir: str, params: Dict[str, Any], config: Mapping[str, Any], progres
     if "receiver_depth_max_m" in shared["params"]:
         params["receiver_depth_max_m"] = float(shared["params"]["receiver_depth_max_m"])
     ice = bool(params.get("ice_reflection_enabled"))
-    solved = []
-    for index, section in enumerate(sections, 1):
-        progress("2/4", f"{model} 正在计算方位 {index}/{len(sections)}。")
+    def solve_section(index, section):
         if model == "kraken":
-            result = _kraken_section(shared, section, index, path, ice)
-        elif model == "ram":
-            result = _ram_section(shared, section, index, path)
-        else:
-            raise ValueError(f"不支持的声学模型：{model}")
-        solved.append(result)
+            return _kraken_section(shared, section, index, path, ice)
+        if model == "ram":
+            return _ram_section(shared, section, index, path)
+        raise ValueError(f"不支持的声学模型：{model}")
+
+    solved = [None] * len(sections)
+    thread_count = _bearing_thread_count(len(sections), config)
+    with ThreadPoolExecutor(
+        max_workers=thread_count,
+        thread_name_prefix=f"{model}-bearing",
+    ) as pool:
+        futures = {
+            pool.submit(solve_section, index, section): index
+            for index, section in enumerate(sections, 1)
+        }
+        for completed, future in enumerate(as_completed(futures), 1):
+            index = futures[future]
+            solved[index - 1] = future.result()
+            progress("2/4", f"{model} 已完成方位 {completed}/{len(sections)}。")
     progress("4/4", "正在导出统一二维/三维传播损失结果。")
     return _export(path, shared, solved, model, started)
