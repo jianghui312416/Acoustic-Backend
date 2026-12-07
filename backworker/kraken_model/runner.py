@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
+from .. import process_registry
 from .config import load_config
 from .environment import write_environment_file, write_field_file
 from .results import field_statistics, load_field_result, parse_mode_summary, write_json, write_tl_netcdf
@@ -54,7 +55,7 @@ def _run_program(executable: Path, root_name: str, work_dir: Path, timeout_secon
         subprocess.list2cmdline(command), encoding="utf-8"
     )
     try:
-        completed = subprocess.run(
+        completed = process_registry.run(
             command,
             cwd=work_dir,
             stdout=subprocess.PIPE,

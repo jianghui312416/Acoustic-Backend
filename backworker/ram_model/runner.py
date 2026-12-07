@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
+from .. import process_registry
 from .config import load_config
 from .environment import write_ram_input
 from .results import read_tl_grid, read_tl_line, result_statistics, write_json, write_tl_netcdf
@@ -31,7 +32,7 @@ def _run_program(executable: Path, work_dir: Path, timeout_seconds: int) -> None
     command = [str(executable)]
     (work_dir / "ram.command.txt").write_text(subprocess.list2cmdline(command), encoding="utf-8")
     try:
-        completed = subprocess.run(
+        completed = process_registry.run(
             command,
             cwd=work_dir,
             stdout=subprocess.PIPE,

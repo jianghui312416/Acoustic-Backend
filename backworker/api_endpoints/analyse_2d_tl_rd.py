@@ -1,6 +1,10 @@
 """二维传播损失接口。"""
 
-from .common import apply_fixed_acoustic_model, create_portal_router, handle_portal_payload
+from .common import (
+    apply_fixed_acoustic_model,
+    create_portal_router,
+    handle_portal_payload,
+)
 
 
 PLUGIN_NAME = "Analyse2DTLRD"
@@ -17,13 +21,14 @@ def handle(payload):
 
         params, row, col = core._portal_2d_tl_params(request_payload)
         apply_fixed_acoustic_model(params, "bellhop")
+        params["compute_rays"] = False
         job_id, job_dir, _ = core._run_portal_job(params)
         response_payload = core._build_2d_transmission_loss_response(
             job_dir, row, col, params.get("freq_hz")
         )
         return response_payload, job_id
 
-    return handle_portal_payload(payload, PLUGIN_NAME, build_response)
+    return handle_portal_payload(payload, PLUGIN_NAME, build_response, persist_response=False)
 
 
 def create_router(openapi_extra):

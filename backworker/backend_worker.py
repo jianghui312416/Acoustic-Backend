@@ -64,7 +64,7 @@ import sys
 sys.path.insert(0, BASE)
 sys.path.insert(0, PROJECT)
 import ice_reflection_trc
-from backworker import auth_config, auth_context, auth_database, auth_endpoints, auth_service
+from backworker import auth_config, auth_context, auth_database, auth_endpoints, auth_service, process_registry
 from backworker.auth_middleware import AuthMiddleware
 from backworker.compute_limiter import ComputeQueueError, compute_limiter
 from backworker import config_loader
@@ -238,9 +238,9 @@ PORTAL_COMMON_REQUEST_FIELDS = {
     "rdataSource", "rtime", "srcDepth", "range", "maxFreq", "minFreq",
     "grazingAngle", "beamWidth", "isWaterChanged", "receiverDepthMax", "customSSP",
 }
-PORTAL_2D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({"azimuth", "rtimeRes", "seaState", "coherent"})
+PORTAL_2D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({"azimuth", "rtimeRes", "seaState", "coherent", "fieldTaskId"})
 PORTAL_2D_RAY_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union(
-    {"azimuth", "lineCount", "rtimeRes", "terrainProfile"}
+    {"azimuth", "lineCount", "rtimeRes", "terrainProfile", "fieldTaskId"}
 )
 PORTAL_3D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({
     "row", "col", "sector", "azimuth", "seaState", "coherent"
@@ -257,8 +257,10 @@ PORTAL_ICE_COMMON_REQUEST_FIELDS = {
     "rdataSource", "rtime", "rtimeRes", "srcDepth", "range", "maxFreq", "minFreq",
     "isWaterChanged", "receiverDepthMax", "customSSP",
 }
-PORTAL_ICE_2D_TL_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"azimuth", "seaState", "coherent"})
-PORTAL_ICE_2D_RAY_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"azimuth", "lineCount", "rtimeRes"})
+PORTAL_ICE_2D_TL_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({"azimuth", "seaState", "coherent", "fieldTaskId"})
+PORTAL_ICE_2D_RAY_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({
+    "azimuth", "lineCount", "rtimeRes", "terrainProfile", "fieldTaskId"
+})
 PORTAL_ICE_3D_TL_REQUEST_FIELDS = PORTAL_ICE_COMMON_REQUEST_FIELDS.union({
     "row", "col", "sector", "azimuth", "seaState", "coherent"
 })
@@ -1485,6 +1487,12 @@ def _portal_base_params(data, row, col, acoustic_model="bellhop"):
     coherent = _api_bool(data, ("coherent",), _portal_default("coherent", False))
     is_water_changed = _api_bool(data, ("isWaterChanged",), _portal_default("isWaterChanged", False))
     custom_ssp = _api_custom_ssp(data)
+    field_task_id = str(data.get("fieldTaskId") or "").strip().lower()
+    if field_task_id and (
+        len(field_task_id) != 12
+        or any(character not in "0123456789abcdef" for character in field_task_id)
+    ):
+        raise PortalRequestError("fieldTaskId 必须是已有声场的 12 位十六进制任务号。")
     # 门户接口不再从请求体选择模型；具体求解器由 Plugin/SN 对应的处理器固定。
     acoustic_model = acoustic_model_dispatcher.normalise_acoustic_model(acoustic_model)
     receiver_depth_max = _api_float(
@@ -1526,6 +1534,7 @@ def _portal_base_params(data, row, col, acoustic_model="bellhop"):
         "coherent": coherent,
         "is_water_changed": is_water_changed,
         "custom_ssp": custom_ssp,
+        "field_task_id": field_task_id,
         "acoustic_model": acoustic_model,
         "portal_request": {
             "coordX": source_lon,
@@ -1546,6 +1555,7 @@ def _portal_base_params(data, row, col, acoustic_model="bellhop"):
             "seaState": sea_state,
             "coherent": coherent,
             "isWaterChanged": is_water_changed,
+            **({"fieldTaskId": field_task_id} if field_task_id else {}),
             **({"customSSP": custom_ssp} if custom_ssp else {}),
         },
     })
@@ -1961,16 +1971,65 @@ def _api_json_response(payload, status=200):
 # =============================================================================
 # 门户任务执行
 # =============================================================================
+def _field_bearing_slice_dir(field_dir, bearing_deg):
+    """把附加二维切面放进声场根目录的 bearings_2d，沿用 bearing_序号_方位deg 命名。"""
+    root = os.path.join(field_dir, "bearings_2d")
+    angle = float(bearing_deg) % 360.0
+    angle_suffix = f"_{angle:07.3f}deg".replace(".", "p")
+    max_index = 0
+    if os.path.isdir(root):
+        for name in os.listdir(root):
+            path = os.path.join(root, name)
+            if not os.path.isdir(path):
+                continue
+            match = re.match(r"^bearing_(\d+)_", name)
+            if not match:
+                continue
+            max_index = max(max_index, int(match.group(1)))
+            # 同一方位再次切面时复用原目录，重算只替换该方位。
+            if name.endswith(angle_suffix):
+                return path
+    name = bellhop_runner._bearing_directory_name(max_index + 1, angle)
+    return os.path.join(root, name)
+
+
+def _portal_job_location(params):
+    """返回任务号和计算目录；二维切面可归档到已有声场主目录。"""
+    field_task_id = str(params.get("field_task_id") or "").strip().lower()
+    if field_task_id and str(params.get("calculation_mode")) == "2d":
+        job_id = field_task_id
+        field_dir = os.path.abspath(os.path.join(JOBS_DIR, job_id))
+        jobs_root = os.path.abspath(JOBS_DIR)
+        if os.path.dirname(field_dir) != jobs_root or not os.path.isdir(field_dir):
+            raise PortalRequestError(f"fieldTaskId 对应的声场任务不存在：{field_task_id}")
+        bearing = float(params.get("selected_section_theta_deg", 0.0)) % 360.0
+        job_dir = _field_bearing_slice_dir(field_dir, bearing)
+    else:
+        job_id = uuid.uuid4().hex[:12]
+        job_dir = os.path.join(JOBS_DIR, job_id)
+    return job_id, job_dir
+
+
 def _run_portal_job(params):
-    job_id = uuid.uuid4().hex[:12]
-    job_dir = os.path.join(JOBS_DIR, job_id)
+    job_id, job_dir = _portal_job_location(params)
+    if params.get("field_task_id") and os.path.isdir(job_dir):
+        # 同一声场同一方位重算时只替换该方位，避免旧 .ray/.shd 与新结果混杂；
+        # 主声场目录及其它方位目录均不受影响。
+        shutil.rmtree(job_dir)
     os.makedirs(job_dir, exist_ok=True)
     params["job_id"] = job_id
     _normalise_display_params(params)
     _write_json(os.path.join(job_dir, "params.json"), params)
     _write_json(os.path.join(job_dir, "job_status.json"), {
-        "status": "running", "progress": "准备计算", "message": "接口同步计算中。"
+        "status": "running", "progress": "准备计算", "message": "接口同步计算中"
     })
+    single_slice = bool(
+        params.get("field_task_id")
+        and str(params.get("calculation_mode")) == "2d"
+    )
+    if single_slice:
+        params["_single_slice_output"] = True
+    process_registry.set_cancel_baseline()
     progress_log = []
 
     def collect_progress(stage, message):
@@ -1984,6 +2043,7 @@ def _run_portal_job(params):
             job_dir, params, CONFIG, progress_callback=collect_progress
         )
     except Exception as exc:
+        params.pop("_single_slice_output", None)
         _write_json(os.path.join(job_dir, "job_status.json"), {
             "status": "failed",
             "progress": "失败",
@@ -1992,6 +2052,7 @@ def _run_portal_job(params):
             "progress_log": progress_log,
         })
         raise
+    params.pop("_single_slice_output", None)
     if result.get("status") != "ready":
         message = result.get("message") or "计算失败"
         _write_json(os.path.join(job_dir, "job_status.json"), {
@@ -2054,6 +2115,7 @@ def _run_portal_native_3d_ray_job(params, sector, line_count):
         "progress": "Bellhop3D 计算中",
         "message": "正在构建三维声速场、海底和声线扇面。",
     })
+    process_registry.set_cancel_baseline()
     try:
         result = bellhop3d_ray.run(job_dir, params, CONFIG, sector, line_count)
     except Exception as exc:
@@ -2201,7 +2263,9 @@ def _resample_tl(range_km, depth_m, data_range_depth, target_range_km, target_de
 
 
 def _read_tl2d_section(job_dir):
-    path = os.path.join(job_dir, "tl2d_section.nc")
+    path = os.path.join(job_dir, "results", "tl2d_section.nc")
+    if not os.path.isfile(path):
+        path = os.path.join(job_dir, "tl2d_section.nc")
     with netCDF4.Dataset(bellhop_runner._ascii_netcdf_read_path(path), "r") as dataset:
         section = {
             "range_km": _nc_array(dataset, "range_km").ravel(),
@@ -2504,9 +2568,17 @@ def _build_2d_transmission_loss_response(job_dir, row, col, calc_frequency):
     below_bottom = target_depth[:, None] > bottom[None, :]
     grid[below_bottom] = np.nan
     land_columns = (~np.isfinite(bottom)) | (bottom <= 1.0 + 1.0e-9)
+    ssp_depth = np.asarray(section.get("ssp_depth_m", []), dtype=np.float64)
+    ssp_speed = np.asarray(section.get("ssp_sound_speed_mps", []), dtype=np.float64)
+    source_speed = _resample_series(ssp_depth, ssp_speed, target_depth)
     return {
         "calcFrequency": calc_frequency,
         "altList": _build_section_sampling(section, col),
+        "reconstructDataVS": {
+            "size": int(row),
+            "x": _json_array(target_depth, 3),
+            "y": _json_array(source_speed, 4),
+        },
         "transLossData": {
             "size": int(row),
             "transmissionLossVS": {
@@ -2525,6 +2597,7 @@ def _build_ice_2d_transmission_loss_response(job_dir, row, col, calc_frequency, 
     return {
         "calcFrequency": response["calcFrequency"],
         "altList": response["altList"],
+        "reconstructDataVS": response["reconstructDataVS"],
         "iceThickness": _build_2d_ice_thickness_response(job_dir, col, params),
         "transLossData": response["transLossData"],
     }
@@ -2532,7 +2605,9 @@ def _build_ice_2d_transmission_loss_response(job_dir, row, col, calc_frequency, 
 
 def _build_2d_ray_response(job_dir, col, requested_line_count, calc_frequency):
     section = _read_tl2d_section(job_dir)
-    ray_path = os.path.join(job_dir, "ray2d_section.nc")
+    ray_path = os.path.join(job_dir, "results", "ray2d_section.nc")
+    if not os.path.isfile(ray_path):
+        ray_path = os.path.join(job_dir, "ray2d_section.nc")
     with netCDF4.Dataset(bellhop_runner._ascii_netcdf_read_path(ray_path), "r") as dataset:
         counts = _nc_array(dataset, "ray_point_count").astype(np.int64).ravel()
         starts = _nc_array(dataset, "ray_start_index").astype(np.int64).ravel()
@@ -2680,10 +2755,12 @@ def _build_3d_ray_response(
 
     parallel = {}
     try:
-        with open(
-            os.path.join(job_dir, "sources", "source_001", "multibearing_2d_manifest.json"),
-            "r", encoding="utf-8",
-        ) as stream:
+        manifest_path = os.path.join(job_dir, "multibearing_2d_manifest.json")
+        if not os.path.isfile(manifest_path):
+            manifest_path = os.path.join(
+                job_dir, "sources", "source_001", "multibearing_2d_manifest.json"
+            )
+        with open(manifest_path, "r", encoding="utf-8") as stream:
             manifest = json.load(stream)
         parallel = {
             "mode": "bearing_thread_pool",
@@ -2725,7 +2802,23 @@ def _read_source_ssp(job_dir):
             np.asarray(ssp.get("sound_speed_mps") or [], dtype=np.float64),
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
+        pass
+
+    # TL-only 任务会主动清理 interactive_panels.json，但保留的 NetCDF 已包含
+    # 声源位置 SSP。工作区恢复时直接从 TL 文件读取，避免声速剖面消失。
+    for filename in ("tl3d_depth_theta_range.nc", "tl2d_section.nc"):
+        path = os.path.join(job_dir, filename)
+        try:
+            with netCDF4.Dataset(bellhop_runner._ascii_netcdf_read_path(path), "r") as dataset:
+                if "ssp_depth_m" not in dataset.variables or "ssp_sound_speed_mps" not in dataset.variables:
+                    continue
+                return (
+                    _nc_array(dataset, "ssp_depth_m").ravel(),
+                    _nc_array(dataset, "ssp_sound_speed_mps").ravel(),
+                )
+        except (OSError, ValueError, KeyError):
+            continue
+    return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
 
 
 def _build_3d_transmission_loss_response(job_dir, row, col, requested_sector, calc_frequency):
@@ -4347,6 +4440,15 @@ def delete_user_workspace(workspace_id: str, request: Request):
     return {"ok": True, "workspace_id": workspace_id}
 
 
+@app.post("/cancel_compute")
+def cancel_compute(request: Request):
+    """终止当前正在运行的全部声场求解器子进程。"""
+    if auth_config.enabled() and not _request_user(request):
+        raise HTTPException(status_code=401)
+    terminated = process_registry.cancel_all()
+    return {"ok": True, "terminated": terminated}
+
+
 @app.post("/abandon/{job_id}")
 def abandon(job_id, request: Request):
     if not _safe_id(job_id):
@@ -4362,6 +4464,7 @@ def abandon(job_id, request: Request):
         raise HTTPException(status_code=404)
     previous = current.get("status")
     if previous in ("running", "queued"):
+        process_registry.cancel_all()
         _set_job_status(job_id, status_path, {
             "status": "failed",
             "progress": "已取消",
@@ -5057,6 +5160,7 @@ def _run_job(job_id, job_dir, params):
             "status": "running", "progress": "准备计算", "message": "正在校验声源与环境文件。",
             "source_count": source_count, "completed_tasks": 0, "total_tasks": 0, "percent": 0.0,
         }, event="job_progress")
+        process_registry.set_cancel_baseline()
         for warning in params.get("_parameter_warnings", []) if isinstance(params.get("_parameter_warnings"), list) else []:
             report_progress("0/7", f"参数提示：{warning}")
         result = acoustic_model_dispatcher.run(job_dir, params, CONFIG, progress_callback=report_progress)
@@ -5102,6 +5206,7 @@ _FRONTEND_ROUTE_PATHS = {
     "/api/gebco",
     "/api/era5/wind",
     "/api/hycom/current",
+    "/cancel_compute",
     "/jobs",
     "/jobs/{job_id}/visualization",
     "/jobs/{job_id}/restore",

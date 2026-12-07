@@ -29,7 +29,7 @@ def handle(payload):
         )
         return response_payload, job_id
 
-    return handle_portal_payload(payload, PLUGIN_NAME, build_response)
+    return handle_portal_payload(payload, PLUGIN_NAME, build_response, persist_response=False)
 
 
 def create_router(openapi_extra):

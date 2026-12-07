@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from .. import acoustic_environment
+from .. import process_registry
 from ..bellhop_model import results as bellhop_results
 from ..bellhop_model import runner as bellhop_runner
 from ..ocean_environment_source import DEFAULT_SOURCE as environment_source
@@ -151,7 +152,7 @@ def _run_solver(executable: Path, work_dir: Path, timeout_sec: float) -> None:
         subprocess.list2cmdline(command), encoding="utf-8"
     )
     try:
-        completed = subprocess.run(
+        completed = process_registry.run(
             command,
             cwd=str(work_dir),
             timeout=float(timeout_sec),

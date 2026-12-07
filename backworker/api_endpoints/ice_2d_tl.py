@@ -18,6 +18,7 @@ def handle(payload):
 
         params, row, col = core._portal_2d_tl_params(request_payload)
         apply_fixed_acoustic_model(params, "bellhop")
+        params["compute_rays"] = False
         params["ice_reflection_enabled"] = True
         params["ice_data"] = ice_data_path
         job_id, job_dir, _ = core._run_portal_job(params)
@@ -26,7 +27,7 @@ def handle(payload):
         )
         return response_payload, job_id
 
-    return handle_portal_payload(payload, PLUGIN_NAME, build_response)
+    return handle_portal_payload(payload, PLUGIN_NAME, build_response, persist_response=False)
 
 
 def create_router(openapi_extra):

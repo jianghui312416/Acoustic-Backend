@@ -24,14 +24,18 @@ _BEARING_RE = re.compile(r"bearing_\d+_(\d+)p(\d+)deg", re.IGNORECASE)
 
 
 def _bearing_from_path(path: Path) -> float:
-    match = _BEARING_RE.search(path.parent.name)
+    match = _BEARING_RE.search(str(path))
     if match is None:
-        raise ValueError(f"无法从 Bellhop 方位目录读取角度：{path.parent.name}")
+        raise ValueError(f"无法从 Bellhop 方位目录读取角度：{path}")
     return float(f"{match.group(1)}.{match.group(2)}") % 360.0
 
 
 def _load_bearing_fields(job_dir: str | Path) -> list[dict[str, Any]]:
-    paths = sorted(Path(job_dir).glob("sources/source_*/bearings_2d/bearing_*/Point2D_TL.shd"))
+    root = Path(job_dir)
+    paths = sorted(root.glob("sources/source_*/bearings_2d/bearing_*/Point2D_TL.shd"))
+    paths += sorted(root.glob("sources/source_*/bearings_2d/bearing_*/results/Point2D_TL.shd"))
+    paths += sorted(root.glob("bearings_2d/bearing_*/results/Point2D_TL.shd"))
+    paths = sorted(set(paths))
     if not paths:
         raise FileNotFoundError(f"Bellhop 阵元任务缺少 Point2D_TL.shd：{job_dir}")
     fields = []

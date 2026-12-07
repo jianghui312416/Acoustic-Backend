@@ -33,6 +33,7 @@ from scipy.ndimage import binary_dilation
 from . import environment as bellhop_environment
 from . import results as bellhop_results
 from .. import ice_reflection_trc
+from .. import process_registry
 from .. import pm_wave_spectrum
 from ..database_source import (
     PostgresBottomGeoacousticsReader,
@@ -2013,7 +2014,7 @@ def _run_solver(
             process_env[name] = "1"
     (work_dir / f"{root_name}_command.txt").write_text(subprocess.list2cmdline(command), encoding="utf-8")
     try:
-        completed = subprocess.run(
+        completed = process_registry.run(
             command, cwd=str(work_dir), timeout=timeout_sec,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             encoding="utf-8", errors="replace", check=False,
@@ -2054,16 +2055,20 @@ def _parse_2d_bearing_outputs(
     section: Dict[str, Any],
     calculation_radius_km: float,
     tl_depth_max_m: float,
+    include_rays: bool = True,
 ) -> Dict[str, Any]:
     """解析一个已完成方位的结果，方便导出失败后复用求解器输出。"""
-    header, raw_rays = bellhop_results.parse_ray_file(work_dir / "Point2D.ray")
-    for ray in raw_rays:
-        ray["bearing_deg"] = float(bearing_deg)
-        ray["bearing_index"] = int(bearing_index)
-    rays = bellhop_results.normalise_rays(
-        raw_rays, header, float(params["center_lon"]), float(params["center_lat"]),
-        0.0, 0.0, calculation_radius_km,
-    )
+    header: Dict[str, Any] = {}
+    rays: List[Dict[str, Any]] = []
+    if include_rays:
+        header, raw_rays = bellhop_results.parse_ray_file(work_dir / "Point2D.ray")
+        for ray in raw_rays:
+            ray["bearing_deg"] = float(bearing_deg)
+            ray["bearing_index"] = int(bearing_index)
+        rays = bellhop_results.normalise_rays(
+            raw_rays, header, float(params["center_lon"]), float(params["center_lat"]),
+            0.0, 0.0, calculation_radius_km,
+        )
     shd = bellhop_results.read_shd_bin(work_dir / "Point2D_TL.shd")
     shd = bellhop_results.align_shd_axes_to_environment(
         shd, bearing_deg, bearing_deg, calculation_radius_km, tl_depth_max_m,
@@ -2089,6 +2094,104 @@ def _parse_2d_bearing_outputs(
         "profile_sound_speed_mps": np.asarray(section["sound_speed_mps"], dtype=np.float64),
         "directory": work_dir.name,
     }
+
+
+def _run_2d_tl_only(
+    bearing_index: int,
+    bearing_deg: float,
+    work_dir: Path,
+    params: Dict[str, Any],
+    settings: Dict[str, Any],
+    executable: str,
+    environment: Dict[str, Any],
+    section: Dict[str, Any],
+    solver_section: Dict[str, Any],
+    calculation_radius_km: float,
+    tl_depth_max_m: float,
+    progress: Callable[[str, str], None],
+) -> Dict[str, Any]:
+    """只运行 Bellhop TL，不创建或解析 Point2D 声线任务。"""
+    tl_root = "Point2D_TL"
+    shd_path = work_dir / f"{tl_root}.shd"
+    if shd_path.is_file():
+        try:
+            result = _parse_2d_bearing_outputs(
+                bearing_index, bearing_deg, work_dir, params, section,
+                calculation_radius_km, tl_depth_max_m, include_rays=False,
+            )
+            result["reused"] = True
+            return result
+        except Exception:
+            pass
+
+    if settings["ssp_mode"] == "range_dependent":
+        _write_2d_ssp(work_dir / f"{tl_root}.ssp", solver_section)
+    long_bottom = (
+        solver_section["bottom_geoacoustics"]["fields"]
+        if settings["bottom_geo_long"] else None
+    )
+    _write_2d_boundary(
+        work_dir / f"{tl_root}.bty", solver_section["range_km"],
+        solver_section["bottom_depth_m"], settings["boundary_interpolation"],
+        long_bottom,
+    )
+    if settings["use_altimetry_file"]:
+        _write_2d_boundary(
+            work_dir / f"{tl_root}.ati", solver_section["range_km"],
+            solver_section["surface_depth_m"], "L",
+        )
+    _write_2d_env(
+        work_dir / f"{tl_root}.env", params, settings, environment, solver_section,
+        calculation_radius_km, tl_depth_max_m, settings["tl_run_type"],
+    )
+    _stage_ice_reflection_for_env(work_dir / f"{tl_root}.env", params, settings)
+    progress("tl", f"方位 {bearing_deg:.3f}°：Bellhop 2D 精确 TL")
+    try:
+        _run_solver(
+            executable, tl_root, work_dir, settings["timeout_sec"],
+            bool(settings["solver_singlethread"]),
+        )
+    except Exception as exc:
+        tl_error = str(exc)
+        outside_ssp_box = "outside the box" in tl_error.lower() and "soundspeed" in tl_error.lower()
+        if not (settings["ssp_mode"] == "range_dependent" and outside_ssp_box):
+            raise
+        progress("tl", f"方位 {bearing_deg:.3f}°：Q-SSP TL 触及左边界，改用平均声速重算 TL")
+        tl_settings = dict(settings)
+        tl_settings["ssp_mode"] = "mean"
+        tl_settings["ssp_interpolation"] = "C"
+        _write_2d_boundary(
+            work_dir / f"{tl_root}.bty", section["range_km"],
+            section["bottom_depth_m"], settings["boundary_interpolation"],
+            section["bottom_geoacoustics"]["fields"] if settings["bottom_geo_long"] else None,
+        )
+        if settings["use_altimetry_file"]:
+            _write_2d_boundary(
+                work_dir / f"{tl_root}.ati", section["range_km"],
+                section["surface_depth_m"], "L",
+            )
+        (work_dir / f"{tl_root}.ssp").unlink(missing_ok=True)
+        _write_2d_env(
+            work_dir / f"{tl_root}.env", params, tl_settings, environment, section,
+            calculation_radius_km, tl_depth_max_m, settings["tl_run_type"],
+        )
+        _stage_ice_reflection_for_env(work_dir / f"{tl_root}.env", params, tl_settings)
+        shd_path.unlink(missing_ok=True)
+        (work_dir / f"{tl_root}.prt").unlink(missing_ok=True)
+        try:
+            _run_solver(
+                executable, tl_root, work_dir, settings["timeout_sec"],
+                bool(settings["solver_singlethread"]),
+            )
+        except Exception as retry_exc:
+            raise RuntimeError(f"{tl_error}\n平均声速 TL 重试仍失败：{retry_exc}") from retry_exc
+
+    result = _parse_2d_bearing_outputs(
+        bearing_index, bearing_deg, work_dir, params, section,
+        calculation_radius_km, tl_depth_max_m, include_rays=False,
+    )
+    result["reused"] = False
+    return result
 
 
 def _run_2d_bearing(
@@ -2141,6 +2244,12 @@ def _run_2d_bearing(
         )
         params["receiver_depth_max_m"] = tl_depth_max_m
     solver_section = _section_with_left_guard(section) if settings["ssp_mode"] == "range_dependent" else section
+    if not bool(params.get("compute_rays", True)):
+        return _run_2d_tl_only(
+            bearing_index, bearing_deg, work_dir, params, settings, executable,
+            environment, section, solver_section, calculation_radius_km,
+            tl_depth_max_m, progress,
+        )
     root = "Point2D"
     if _ray_is_usable(work_dir / f"{root}.ray") and (work_dir / "Point2D_TL.shd").is_file():
         try:
@@ -2757,7 +2866,8 @@ def _prepare_source_context(
             ),
             **local_settings.get("ice_reflection_diagnostics", {}),
         }
-    _write_flag(work_dir / "multibearing_2d_manifest.json", manifest)
+    if not source_params.get("_single_slice_output"):
+        _write_flag(work_dir / "multibearing_2d_manifest.json", manifest)
     return {
         "source_index": source_index,
         "source_lat": source_lat,
@@ -2791,9 +2901,12 @@ def _run_prepared_bearing(
     progress_lock: threading.Lock,
 ) -> Dict[str, Any]:
     """执行一个已经准备完成的方位剖面任务。"""
-    directory = context["work_dir"] / "bearings_2d" / _bearing_directory_name(
-        bearing_index, bearing_deg
-    )
+    directory_name = _bearing_directory_name(bearing_index, bearing_deg)
+    directory = context["work_dir"] / "bearings_2d" / directory_name
+    process_dir = directory / "process"
+    results_dir = directory / "results"
+    process_dir.mkdir(parents=True, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
 
     def bearing_progress(kind: str, message: str) -> None:
         """把单方位进度转发为声源级进度消息。"""
@@ -2804,10 +2917,10 @@ def _run_prepared_bearing(
                 f"声源 {context['source_index']} [{bearing_index}/{len(context['bearings'])}] {message}",
             )
 
-    return _run_2d_bearing(
+    section = _run_2d_bearing(
         bearing_index,
         bearing_deg,
-        directory,
+        process_dir,
         context["params"],
         context["settings"],
         context["executable"],
@@ -2820,6 +2933,18 @@ def _run_prepared_bearing(
         context["tl_depth_max_m"],
         bearing_progress,
     )
+    # 中间文件保留在 process；Point2D_TL.* 结果移到 results，结构与该声场后续
+    # 手动点击生成的二维切面完全一致。
+    for name in os.listdir(process_dir):
+        if not name.startswith("Point2D_TL"):
+            continue
+        if name.endswith(("_command.txt", "_stdout.log", "_stderr.log")):
+            continue
+        source_path = process_dir / name
+        if source_path.is_file():
+            shutil.move(str(source_path), str(results_dir / name))
+    section["directory"] = directory_name
+    return section
 
 
 def _ordered_bearing_sections(context):
@@ -2885,9 +3010,10 @@ def _finalise_source_context(context: Dict[str, Any]) -> Dict[str, Any]:
     grid = context["grid"]
     bathymetry = context["bathymetry"]
     rays = _merge_section_rays(sections)
-    rays = bellhop_results.reclassify_ray_reflections(
-        rays, grid["x_rel_axis_km"], grid["y_rel_axis_km"], bathymetry["depth_m"]
-    )
+    if rays:
+        rays = bellhop_results.reclassify_ray_reflections(
+            rays, grid["x_rel_axis_km"], grid["y_rel_axis_km"], bathymetry["depth_m"]
+        )
     bottom_polar = bellhop_results.sample_bottom_polar(
         grid["x_rel_axis_km"], grid["y_rel_axis_km"], bathymetry["depth_m"],
         bearings, first_range,
@@ -3379,8 +3505,67 @@ def run(
     # 为每个声源准备独立的计算上下文，包括局部网格、环境、地形、参数和方位列表
     source_contexts: List[Dict[str, Any]] = []
     try:
+        if params.get("_single_slice_output"):
+            # 附加二维切面：直接只计算请求方位，写入 process/results，
+            # 不生成 sources/、multisource_manifest、interactive_panels 等三维任务产物。
+            process_dir = out / "process"
+            results_dir = out / "results"
+            process_dir.mkdir(parents=True, exist_ok=True)
+            results_dir.mkdir(parents=True, exist_ok=True)
+            bearing = float(
+                params.get("selected_section_theta_deg", params.get("beta_min", 0.0))
+            ) % 360.0
+            context = prepared_environment.build_bellhop_source_context(
+                0, process_dir, notify, _prepare_source_context
+            )
+            context["bearings"] = np.asarray([bearing], dtype=np.float64)
+            context["manifest"]["bearing_count"] = 1
+            context["manifest"]["bearings"] = []
+            section = _run_2d_bearing(
+                1,
+                bearing,
+                process_dir,
+                context["params"],
+                context["settings"],
+                context["executable"],
+                context["grid"],
+                context["environment"],
+                context["bathymetry"],
+                context["altimetry"],
+                context["bottom_geoacoustics"],
+                context["calculation_radius_km"],
+                context["tl_depth_max_m"],
+                notify,
+            )
+            context["sections_by_index"][1] = section
+            for name in os.listdir(process_dir):
+                if not name.startswith("Point2D_TL"):
+                    continue
+                if name.endswith(("_command.txt", "_stdout.log", "_stderr.log")):
+                    continue
+                source_path = process_dir / name
+                if source_path.is_file():
+                    shutil.move(str(source_path), str(results_dir / name))
+            source = _finalise_source_context(context)
+            bellhop_results.write_tl_section_nc(
+                source, context["params"], results_dir / "tl2d_section.nc"
+            )
+            include_rays = bool(context["params"].get("compute_rays", True))
+            if include_rays:
+                bellhop_results.write_ray_section_nc(
+                    [source], context["params"], results_dir / "ray2d_section.nc"
+                )
+            elapsed = time.time() - started
+            files = ["results/tl2d_section.nc"]
+            if include_rays:
+                files.append("results/ray2d_section.nc")
+            return {"status": "ready", "elapsed": elapsed, "files": files}
+        single_source = total_sources == 1
         for index, _point in enumerate(points, 1):
             source_dir = out / "sources" / f"source_{index:03d}"
+            # 单声场把 bearings_2d 直接放在任务根目录，与后续手动二维切面一致；
+            # 多声源仍按声源分目录，避免同方位互相覆盖。
+            work_dir = out if single_source else source_dir
 
             def source_progress(stage: str, message: str, idx=index) -> None:
                 """给进度消息增加当前声源序号前缀。"""
@@ -3389,7 +3574,7 @@ def run(
             source_contexts.append(
                 prepared_environment.build_bellhop_source_context(
                     index - 1,
-                    source_dir,
+                    work_dir,
                     source_progress,
                     _prepare_source_context,
                 )

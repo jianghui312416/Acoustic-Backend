@@ -1334,23 +1334,23 @@ def export_job_results(
         raise ValueError("当前多方位 2D 拼接版本必须且只能导出一个声源结果")
     out = Path(job_dir)
     source = sources[0]
-    for source in sources:
-        attach_tl_to_rays(source)
-
-    ray_count = write_ray3d_nc(sources, out / "ray3d_wgs84.nc")
-    write_ray_section_nc(sources, params, out / "ray2d_section.nc")
+    include_rays = bool(params.get("compute_rays", True))
+    ray_count = 0
+    if include_rays:
+        for source in sources:
+            attach_tl_to_rays(source)
+        ray_count = write_ray3d_nc(sources, out / "ray3d_wgs84.nc")
+        write_ray_section_nc(sources, params, out / "ray2d_section.nc")
     write_tl3d_nc(sources, out / "tl3d_depth_theta_range.nc")
     write_tl_section_nc(source, params, out / "tl2d_section.nc")
 
-    # 三维 TL / 声线响应已由接口写回 response_<Plugin>.json。
-    # 不再生成当前后端未消费的笛卡尔 TL、水平 TL 和 scene3d.json。
-    interactive = build_interactive_json(sources, params, master)
-    _write_json(out / "interactive_panels.json", interactive)
+    files = ["tl3d_depth_theta_range.nc", "tl2d_section.nc"]
+    if include_rays:
+        interactive = build_interactive_json(sources, params, master)
+        _write_json(out / "interactive_panels.json", interactive)
+        files = ["ray3d_wgs84.nc", "ray2d_section.nc", *files, "interactive_panels.json"]
     return {
         "ray_count": ray_count,
         "source_count": len(sources),
-        "files": [
-            "ray3d_wgs84.nc", "ray2d_section.nc", "tl3d_depth_theta_range.nc",
-            "tl2d_section.nc", "interactive_panels.json",
-        ],
+        "files": files,
     }

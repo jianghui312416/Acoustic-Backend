@@ -195,6 +195,8 @@ def _generate_static_native_arrivals(
     if jobs_dir.resolve() not in job_dir.parents:
         raise ValueError("Bellhop arrivals 任务目录越界")
     templates = list(job_dir.glob("sources/source_*/bearings_2d/*/Point2D_TL.env"))
+    templates += list(job_dir.glob("sources/source_*/bearings_2d/*/results/Point2D_TL.env"))
+    templates += list(job_dir.glob("bearings_2d/bearing_*/results/Point2D_TL.env"))
     if not templates:
         templates = list(job_dir.rglob("Point2D_TL.env"))
     if not templates:
