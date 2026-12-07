@@ -29,10 +29,11 @@ import numpy as np
 # =============================================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    try:
-        await asyncio.to_thread(auth_database.initialize)
-    except Exception as exc:
-        logging.getLogger(__name__).error("认证数据库初始化失败：%s", exc)
+    if auth_config.enabled():
+        try:
+            await asyncio.to_thread(auth_database.initialize)
+        except Exception as exc:
+            logging.getLogger(__name__).error("认证数据库初始化失败：%s", exc)
     _reconcile_orphaned_jobs()
     yield
 
@@ -63,7 +64,7 @@ import sys
 sys.path.insert(0, BASE)
 sys.path.insert(0, PROJECT)
 import ice_reflection_trc
-from backworker import auth_context, auth_database, auth_endpoints, auth_service
+from backworker import auth_config, auth_context, auth_database, auth_endpoints, auth_service
 from backworker.auth_middleware import AuthMiddleware
 from backworker.compute_limiter import ComputeQueueError, compute_limiter
 from backworker import config_loader
@@ -3906,6 +3907,8 @@ def _is_admin(user) -> bool:
 
 
 def _job_access_allowed(user, job_id: str) -> bool:
+    if not auth_config.enabled():
+        return True
     if not user:
         return False
     if _is_admin(user):
@@ -3936,6 +3939,8 @@ def _workspace_user(request: Request) -> dict:
 
 
 def _owned_job_ids(user) -> set[str] | None:
+    if not auth_config.enabled():
+        return None
     if _is_admin(user):
         return None
     try:
@@ -3955,6 +3960,8 @@ def _register_job_for_request(request, job_id: str | None, plugin: str | None, s
 
 
 def _update_job_status_safely(job_id: str, status: str) -> None:
+    if not auth_config.enabled():
+        return
     try:
         auth_database.set_job_status(job_id, status)
     except Exception as exc:
@@ -4263,11 +4270,12 @@ def delete_workspace_job(job_id, request: Request):
         shutil.rmtree(job_dir)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"删除工作失败：{exc}")
-    try:
-        auth_database.delete_job(job_id)
-        auth_database.remove_job_from_workspaces(int(user["id"]), job_id)
-    except Exception:
-        pass
+    if auth_config.enabled():
+        try:
+            auth_database.delete_job(job_id)
+            auth_database.remove_job_from_workspaces(int(user["id"]), job_id)
+        except Exception:
+            pass
     return {"ok": True, "job_id": job_id}
 
 
@@ -4750,6 +4758,8 @@ def _websocket_token(websocket: WebSocket) -> str | None:
 
 
 async def _websocket_user(websocket: WebSocket):
+    if not auth_config.enabled():
+        return None, {"id": 0, "username": "local", "role": "admin", "status": "active"}
     token = _websocket_token(websocket)
     if not token:
         return None, None

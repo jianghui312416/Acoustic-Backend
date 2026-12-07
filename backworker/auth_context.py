@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from contextvars import ContextVar
 
-from . import auth_database
+from . import auth_config, auth_database
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ def current_user_id() -> int | None:
 
 
 def register_job(job_id: str | None, plugin: str | None, status: str = "completed", user_id: int | None = None) -> None:
-    if not job_id:
+    if not job_id or not auth_config.enabled():
         return
     owner = user_id if user_id is not None else current_user_id()
     try:

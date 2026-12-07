@@ -16,6 +16,7 @@ python -m venv .venv
 ## 用户认证
 
 - 认证配置统一放在 `config/data_config.json` 的 `AUTH` 段，不再使用 env 文件：
+  - `AUTH.enabled`：设为 `false` 时关闭登录、跳过认证数据库初始化；适合单机免登录部署。前端同时设置 `VITE_AUTH_ENABLED=false`。
   - `AUTH.database`：独立认证数据库，默认 `acoustic_auth`；首次启动自动创建数据库与 `auth_users`、`auth_tokens`、`auth_jobs`、`auth_workspaces`、`auth_operation_logs` 表。主机/端口/账号密码为空时继承 `DATA_SERVICES.api1`。
   - `AUTH.admin`：初始管理员只在用户表为空时创建，默认 `admin / admin123456`，请修改后重启并尽快登录改密。
   - `AUTH.token_ttl_hours`、`AUTH.registration_auto_approve`、`AUTH.max_concurrent_jobs`、`AUTH.job_queue_wait_seconds`：令牌有效期、是否自动审核、每用户并发数与排队上限。

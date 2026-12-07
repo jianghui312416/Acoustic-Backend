@@ -58,7 +58,7 @@
   },
   "DATA_SOURCES": {
     "temperature": {
-      "mode": "hycom",
+      "mode": "file",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_t3z.nc",
       "files": {
             },
@@ -67,7 +67,7 @@
       "api1_data_type": "DT_ENV_TEMP"
     },
     "salinity": {
-      "mode": "hycom",
+      "mode": "file",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_s3z.nc",
       "files": {
              },
@@ -106,7 +106,7 @@
       "api1_data_type": "DT_ENV_TOPOGRAPHY"
     },
     "ice": {
-      "mode": "hycom",
+      "mode": "file",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_ice.nc",
       "files": {
              },
@@ -196,7 +196,8 @@
     }
   },
   "AUTH": {
-    "_说明": "用户认证与独立 PostgreSQL 数据库配置。认证表位于 acoustic_auth 库，首次启动自动创建；修改本段后无需 env 文件。",
+    "_说明": "enabled=false 时关闭登录且不连接认证数据库；enabled=true 时认证表位于 acoustic_auth 库，首次启动自动创建。",
+    "enabled": false,
     "database": {
       "host": "127.0.0.1",
       "port": 5432,

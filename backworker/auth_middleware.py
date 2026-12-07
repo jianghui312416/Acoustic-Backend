@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from . import auth_database, auth_service
+from . import auth_config, auth_database, auth_service
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,9 @@ def _should_log(path: str, method: str) -> bool:
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
+        if not auth_config.enabled():
+            return await call_next(request)
+
         path = request.url.path or "/"
         method = request.method.upper()
 

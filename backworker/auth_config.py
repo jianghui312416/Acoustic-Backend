@@ -12,6 +12,7 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 CONFIG_PATH = PROJECT_DIR / "config" / "data_config.json"
 
 DEFAULTS: dict[str, Any] = {
+    "enabled": True,
     "database": {
         "host": "127.0.0.1",
         "port": 5432,
@@ -92,6 +93,13 @@ def database_options() -> dict[str, Any]:
         "password": str(database.get("password") or ""),
         "connect_timeout": int(database.get("connect_timeout") or 5),
     }
+
+
+def enabled() -> bool:
+    value = settings().get("enabled", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off"}
+    return bool(value)
 
 
 def pool_max() -> int:
