@@ -14,6 +14,7 @@ from fastapi import APIRouter, Request
 
 from .. import auth_context
 from .. import netcdf_access_lock
+from ..compute_parallel import load_compute_parallel_config
 from .analyse_2d_rt_rd import handle as handle_analyse_2d_rt
 from .analyse_2d_rt_rd_dynamic import handle as handle_analyse_2d_rt_dynamic
 from .analyse_2d_tl_rd import handle as handle_analyse_2d_tl
@@ -57,13 +58,14 @@ PortalHandler = Callable[[Any], Any]
 
 # 普通声场沿用 4 进程 × 4 方位线程；只有信号余量 1 海里加密切面进入专用
 # 8 进程 × 2 方位线程池。两个池共享同一把 NetCDF/HDF5 读取锁。
-ACOUSTIC_PROCESS_COUNT = 4
-ACOUSTIC_BEARING_THREADS_PER_PROCESS = 4
+_COMPUTE_PARALLEL = load_compute_parallel_config()
+ACOUSTIC_PROCESS_COUNT = _COMPUTE_PARALLEL["ACOUSTIC_PROCESS_COUNT"]
+ACOUSTIC_BEARING_THREADS_PER_PROCESS = _COMPUTE_PARALLEL["ACOUSTIC_BEARING_THREADS_PER_PROCESS"]
 ACOUSTIC_GLOBAL_BEARING_LIMIT = (
     ACOUSTIC_PROCESS_COUNT * ACOUSTIC_BEARING_THREADS_PER_PROCESS
 )
-SIGNAL_EXCESS_SLICE_PROCESS_COUNT = 8
-SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS = 2
+SIGNAL_EXCESS_SLICE_PROCESS_COUNT = _COMPUTE_PARALLEL["SIGNAL_EXCESS_SLICE_PROCESS_COUNT"]
+SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS = _COMPUTE_PARALLEL["SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS"]
 SIGNAL_EXCESS_SLICE_EXECUTION_PROFILE = "signal-excess-slice"
 _ACOUSTIC_PLUGIN_MARKERS = ("TLRD", "RTRD", "ImpulseResponse")
 # These handlers only read configuration or remote metadata.  They must not
@@ -327,6 +329,10 @@ async def dispatch_async(payload: Any, user_id: int | None = None):
 
 def payload_plugin_name(payload: Any) -> str:
     return _payload_plugin_name(payload)
+
+
+def payload_execution_profile(payload: Any) -> str:
+    return _payload_execution_profile(payload)
 
 
 def requires_acoustic_process(plugin_name: str) -> bool:

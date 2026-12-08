@@ -65,6 +65,7 @@ sys.path.insert(0, BASE)
 sys.path.insert(0, PROJECT)
 import ice_reflection_trc
 from backworker import auth_config, auth_context, auth_database, auth_endpoints, auth_service, process_registry
+from backworker.compute_parallel import load_compute_parallel_config
 from backworker.auth_middleware import AuthMiddleware
 from backworker.compute_limiter import ComputeQueueError, compute_limiter
 from backworker import config_loader
@@ -88,7 +89,7 @@ from backworker.bellhop_model import results as bellhop_results
 from backworker.bellhop_model import runner as bellhop_runner
 from backworker import catalog_queries, database_source, hycom_service
 from backworker.api_endpoints.registry import PORTAL_PLUGIN_SN_MAP
-from backworker.api_endpoints.dispatcher import payload_plugin_name, requires_acoustic_process
+from backworker.api_endpoints.dispatcher import payload_execution_profile, payload_plugin_name, requires_acoustic_process
 
 # 认证中间件必须覆盖所有业务路由，包括通过 include_router 注册的门户接口。
 app.add_middleware(AuthMiddleware)
@@ -3499,8 +3500,20 @@ async def _unified_portal_endpoint(request: Request):
     user_id = int(user["id"]) if user else None
     plugin_name = payload_plugin_name(payload)
     if requires_acoustic_process(plugin_name):
+        parallel = load_compute_parallel_config()
+        is_signal_excess_slice = payload_execution_profile(payload) == "signal-excess-slice"
+        pool_limit = (
+            parallel["SIGNAL_EXCESS_SLICE_PROCESS_COUNT"]
+            if is_signal_excess_slice
+            else parallel["ACOUSTIC_PROCESS_COUNT"]
+        )
+        # 队列上限至少覆盖对应进程池；AUTH 限制更大时仍以 AUTH 为准。
+        concurrency_limit = max(compute_limiter.max_concurrent(), int(pool_limit))
         try:
-            async with compute_limiter.slot(str(user_id) if user_id else "anonymous"):
+            async with compute_limiter.slot(
+                str(user_id) if user_id else "anonymous",
+                limit=concurrency_limit,
+            ):
                 return await _dispatch_portal_request_async(payload, user_id)
         except ComputeQueueError as exc:
             return JSONResponse(
@@ -4440,6 +4453,22 @@ def delete_user_workspace(workspace_id: str, request: Request):
     return {"ok": True, "workspace_id": workspace_id}
 
 
+@app.get("/compute/parallel")
+def compute_parallel_config():
+    """返回当前生效的并行配置，供前端按进程池大小提交任务。"""
+    parallel = load_compute_parallel_config()
+    return {
+        "acoustic_process_count": parallel["ACOUSTIC_PROCESS_COUNT"],
+        "acoustic_bearing_threads_per_process": parallel["ACOUSTIC_BEARING_THREADS_PER_PROCESS"],
+        "signal_excess_slice_process_count": parallel["SIGNAL_EXCESS_SLICE_PROCESS_COUNT"],
+        "signal_excess_slice_threads_per_process": parallel["SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS"],
+        "bearing_threads_per_source": parallel["BEARING_THREADS_PER_SOURCE"],
+        "max_2d_workers": parallel["MAX_2D_WORKERS"],
+        "max_source_processes": parallel["MAX_SOURCE_PROCESSES"],
+        "auth_max_concurrent_jobs": auth_config.max_concurrent_jobs(),
+    }
+
+
 @app.post("/cancel_compute")
 def cancel_compute(request: Request):
     """终止当前正在运行的全部声场求解器子进程。"""
@@ -5207,6 +5236,7 @@ _FRONTEND_ROUTE_PATHS = {
     "/api/era5/wind",
     "/api/hycom/current",
     "/cancel_compute",
+    "/compute/parallel",
     "/jobs",
     "/jobs/{job_id}/visualization",
     "/jobs/{job_id}/restore",

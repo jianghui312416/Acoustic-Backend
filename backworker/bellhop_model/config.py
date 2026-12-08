@@ -9,6 +9,8 @@ import math
 from pathlib import Path
 from typing import Any, Dict, Mapping, MutableMapping, Optional
 
+from ..compute_parallel import bellhop_parallel_overrides
+
 
 MODULE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_FILE = MODULE_DIR.parent.parent / "config" / "bellhop_config.json"
@@ -99,7 +101,9 @@ def load_config(
     with path.open("r", encoding="utf-8") as stream:
         config = json.load(stream)
     if not isinstance(config, dict):
-        raise ValueError("Bellhop 配置文件根节点必须是对象。")
+        raise ValueError("Bellhop 配置文件顶层必须是对象")
+    # 进程/线程字段统一来自 data_config.json，再让显式 overrides 覆盖。
+    _deep_merge(config, bellhop_parallel_overrides())
     if overrides:
         _deep_merge(config, overrides)
     config["BELLHOP_CXX"] = _resolve_path(config.get("BELLHOP_CXX", ""), path)

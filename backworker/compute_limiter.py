@@ -16,7 +16,7 @@ class ComputeQueueError(RuntimeError):
 
 class ComputeLimiter:
     def __init__(self) -> None:
-        self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._semaphores: dict[tuple[str, int], asyncio.Semaphore] = {}
         self._active: dict[str, int] = {}
         self._queued: dict[str, int] = {}
         self._lock = threading.Lock()
@@ -30,17 +30,19 @@ class ComputeLimiter:
     def _max_wait(self) -> float:
         return auth_config.job_queue_wait_seconds()
 
-    def _semaphore(self, key: str) -> asyncio.Semaphore:
+    def _semaphore(self, key: str, limit: int | None = None) -> asyncio.Semaphore:
+        actual_limit = max(1, int(limit)) if limit is not None else self._limit()
+        cache_key = (key, actual_limit)
         with self._lock:
-            semaphore = self._semaphores.get(key)
+            semaphore = self._semaphores.get(cache_key)
             if semaphore is None:
-                semaphore = asyncio.Semaphore(self._limit())
-                self._semaphores[key] = semaphore
+                semaphore = asyncio.Semaphore(actual_limit)
+                self._semaphores[cache_key] = semaphore
             return semaphore
 
     @asynccontextmanager
-    async def slot(self, user_key: str) -> AsyncIterator[None]:
-        semaphore = self._semaphore(user_key)
+    async def slot(self, user_key: str, limit: int | None = None) -> AsyncIterator[None]:
+        semaphore = self._semaphore(user_key, limit)
         with self._lock:
             self._queued[user_key] = self._queued.get(user_key, 0) + 1
         acquired = False

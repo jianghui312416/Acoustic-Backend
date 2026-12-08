@@ -1,6 +1,19 @@
 {
   "_说明": "数据库、本地环境文件、任务目录、门户网格和公共默认参数。带下划线的说明字段仅供阅读。",
   "CONFIG_VERSION": "2026.09.20-multi-model-v1",
+  "COMPUTE_PARALLEL": {
+    "_说明": "声场计算进程/线程统一配置。ACOUSTIC_PROCESS_COUNT 为普通声场任务进程池大小；SIGNAL_EXCESS_SLICE_* 为三色余量体/1 海里切面专用池；MAX_2D_WORKERS、MAX_SOURCE_PROCESSES、BEARING_THREADS_PER_SOURCE 控制单个任务内部并行。",
+    "ACOUSTIC_PROCESS_COUNT": 4,
+    "ACOUSTIC_BEARING_THREADS_PER_PROCESS": 4,
+    "SIGNAL_EXCESS_SLICE_PROCESS_COUNT": 10,
+    "SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS": 2,
+    "BELLHOP_PARALLEL_MODE": "outer",
+    "MAX_2D_WORKERS": 16,
+    "MAX_SOURCE_PROCESSES": 4,
+    "BEARING_THREADS_PER_SOURCE": 4,
+    "WAYPOINT_WORKER_COUNT": 4,
+    "WAYPOINT_THREADS_PER_PROCESS": 4
+  },
   "DATA_CATALOG": {
     "mode": "file",
     "default_time": "2025-01-02 12:00:00",
@@ -281,6 +294,7 @@
     "CURRENT_20HZ_MAX_RADIUS_KM": 60.0,
     "CURRENT_20HZ_TL_RANGE_COUNT": 301,
     "CURRENT_20HZ_FREQUENCY_WORKERS": 4,
+    "VERTICAL_ARRAY_WORKERS": 2,
     "WIND_SOURCE_PRODUCT_GLOB": "jobs/global_wind_noise_*/global_wind_noise_sources*.nc",
     "RAIN_SOURCE_PRODUCT_GLOB": "jobs/global_rain_noise_*/global_rain_noise_sources*.nc",
     "SHIPPING_SOURCE_PRODUCT_GLOB": "jobs/shipping_sources_ais_*_final/shipping_sources*.nc",
@@ -357,7 +371,7 @@
       "time": "2025-01-02 12:00:00",
       "timeRes": 0,
       "rdataSource": "HYCOM",
-      "rtime": "2025-01-04 12:00:00",
+      "rtime": "2025-01-02 12:00:00",
       "rtimeRes": 0,
       "srcDepth": 150.0,
       "maxFreq": 100,

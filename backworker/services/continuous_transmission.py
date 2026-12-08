@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import firwin2, lfilter, fftconvolve
 
+from ..compute_parallel import load_compute_parallel_config
 from .grid_waymark import (
     GRID_WAYMARK_OUTPUT_SPACING_M,
     MAX_GRID_NODES,
@@ -32,12 +33,13 @@ from .channel_impulse_response import (
 from .waypoint_channel import WaypointChannel, build_waypoints
 
 
-WAYPOINT_WORKER_COUNT = 4
-# 外层 4 个 spawn 进程隔离 NetCDF/HDF5 原生状态。解析三路径模型可以继续在
+_COMPUTE_PARALLEL = load_compute_parallel_config()
+WAYPOINT_WORKER_COUNT = _COMPUTE_PARALLEL["WAYPOINT_WORKER_COUNT"]
+# 外层 spawn 进程隔离 NetCDF/HDF5 原生状态。解析三路径模型可以继续在
 # 每个进程内使用线程；Bellhop 会读写 NetCDF4，因此每个进程强制单线程。
 # Windows 的 netCDF4/HDF5 即使访问不同文件也不保证线程安全，否则可能报
 # “NetCDF: Problem with HDF5 dimscales”。
-WAYPOINT_THREADS_PER_PROCESS = 4
+WAYPOINT_THREADS_PER_PROCESS = _COMPUTE_PARALLEL["WAYPOINT_THREADS_PER_PROCESS"]
 
 
 def _safe_waypoint_thread_count(config, requested, item_count):
