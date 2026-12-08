@@ -9,6 +9,8 @@ PORTAL_PLUGIN_SN_MAP: dict[str, int] = {
     "AnalyseRayTracing": 16,
     "Analyse2DTLRD": 16,
     "Analyse3DTLRD": 16,
+    "Analyse3DTLRDDynamic": 16,
+    "Analyse2DTLRDDynamic": 16,
     "Analyse2DRTRD": 19,
     "Analyse2DRTRDDynamic": 19,
     "Analyse3DRTRDDynamic": 19,

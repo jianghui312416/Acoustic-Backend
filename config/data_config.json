@@ -74,6 +74,11 @@
       "mode": "file",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_t3z.nc",
       "files": {
+         "2025-01-02 12:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_t3z.nc",
+        "2025-01-02 15:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0003_t3z.nc",
+        "2025-01-02 18:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0006_t3z.nc",
+        "2025-01-02 21:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0009_t3z.nc",
+        "2025-01-03 00:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0012_t3z.nc"
             },
       "hycom_variable": "water_temp",
       "api0_tag": "water_temp",
@@ -83,6 +88,11 @@
       "mode": "file",
       "file": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_s3z.nc",
       "files": {
+        "2025-01-02 12:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0000_s3z.nc",
+        "2025-01-02 15:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0003_s3z.nc",
+        "2025-01-02 18:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0006_s3z.nc",
+        "2025-01-02 21:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0009_s3z.nc",
+        "2025-01-03 00:00:00": "D:/JD/HYdata/US058GCOM-OPSnce.espc-d-031-hycom_fcst_glby008_2025010212_t0012_s3z.nc"
              },
       "hycom_variable": "salinity",
       "api0_tag": "salinity",

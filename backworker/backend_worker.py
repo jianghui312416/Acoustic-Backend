@@ -240,11 +240,20 @@ PORTAL_COMMON_REQUEST_FIELDS = {
     "grazingAngle", "beamWidth", "isWaterChanged", "receiverDepthMax", "customSSP",
 }
 PORTAL_2D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({"azimuth", "rtimeRes", "seaState", "coherent", "fieldTaskId"})
+# 连续二维声场（动态分析）在标准二维 TL 请求基础上增加动态维度及其点位列表。
+PORTAL_2D_TL_DYNAMIC_REQUEST_FIELDS = PORTAL_2D_TL_REQUEST_FIELDS.union({
+    "dynamicAxis", "dynamicValues", "acousticModel", "ice"
+})
 PORTAL_2D_RAY_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union(
     {"azimuth", "lineCount", "rtimeRes", "terrainProfile", "fieldTaskId"}
 )
 PORTAL_3D_TL_REQUEST_FIELDS = PORTAL_COMMON_REQUEST_FIELDS.union({
     "row", "col", "sector", "azimuth", "seaState", "coherent"
+})
+# 连续声场（动态分析）在标准三维 TL 请求基础上增加动态维度及其点位列表，
+# 并携带该任务使用的声学模型与是否冰区两个开关。
+PORTAL_3D_TL_DYNAMIC_REQUEST_FIELDS = PORTAL_3D_TL_REQUEST_FIELDS.union({
+    "dynamicAxis", "dynamicValues", "acousticModel", "ice"
 })
 PORTAL_3D_RAY_REQUEST_FIELDS = PORTAL_3D_TL_REQUEST_FIELDS.union(
     {"lineCount", "rtimeRes"}
@@ -2241,6 +2250,26 @@ def _resample_series(x_axis, values, target_x):
     return np.interp(target, x, y, left=np.nan, right=np.nan)
 
 
+def _resample_tl_axis(x_axis, values, target_x):
+    """严格重采样：单一样本只赋给最近目标点，不铺满整条轴。
+
+    近场某些距离列只有一个深度层有有效 TL（其余为缺测）。若像
+    ``_resample_series`` 那样把单一样本铺满整条目标轴，就会把该低 TL 沿深度
+    方向扩展成贯穿全水柱的伪色带（距离接近 0 时的红色竖条）。这里只在最近的
+    目标点写入该值，其余保持 NaN，由调用方统一转为缺测。
+    """
+    x, y = _sorted_xy(x_axis, values)
+    target = np.asarray(target_x, dtype=np.float64)
+    out = np.full(target.shape, np.nan, dtype=np.float64)
+    if len(x) == 0:
+        return out
+    if len(x) == 1:
+        index = int(np.argmin(np.abs(target - float(x[0]))))
+        out[index] = float(y[0])
+        return out
+    return np.interp(target, x, y, left=np.nan, right=np.nan)
+
+
 def _resample_tl(range_km, depth_m, data_range_depth, target_range_km, target_depth_m):
     r = np.asarray(range_km, dtype=np.float64).ravel()
     z = np.asarray(depth_m, dtype=np.float64).ravel()
@@ -2256,10 +2285,10 @@ def _resample_tl(range_km, depth_m, data_range_depth, target_range_km, target_de
     values = values[r_order, :][:, z_order]
     by_range = np.full((len(target_range_km), len(z)), np.nan, dtype=np.float64)
     for iz in range(len(z)):
-        by_range[:, iz] = _resample_series(r, values[:, iz], target_range_km)
+        by_range[:, iz] = _resample_tl_axis(r, values[:, iz], target_range_km)
     out = np.full((len(target_depth_m), len(target_range_km)), np.nan, dtype=np.float64)
     for ir in range(len(target_range_km)):
-        out[:, ir] = _resample_series(z, by_range[ir, :], target_depth_m)
+        out[:, ir] = _resample_tl_axis(z, by_range[ir, :], target_depth_m)
     return out
 
 
@@ -2571,15 +2600,10 @@ def _build_2d_transmission_loss_response(job_dir, row, col, calc_frequency):
     land_columns = (~np.isfinite(bottom)) | (bottom <= 1.0 + 1.0e-9)
     ssp_depth = np.asarray(section.get("ssp_depth_m", []), dtype=np.float64)
     ssp_speed = np.asarray(section.get("ssp_sound_speed_mps", []), dtype=np.float64)
-    source_speed = _resample_series(ssp_depth, ssp_speed, target_depth)
     return {
         "calcFrequency": calc_frequency,
         "altList": _build_section_sampling(section, col),
-        "reconstructDataVS": {
-            "size": int(row),
-            "x": _json_array(target_depth, 3),
-            "y": _json_array(source_speed, 4),
-        },
+        "reconstructDataVS": _reconstruct_ssp_payload(ssp_depth, ssp_speed, target_depth),
         "transLossData": {
             "size": int(row),
             "transmissionLossVS": {
@@ -2792,6 +2816,30 @@ def _build_3d_ray_response(
     }
 
 
+def _reconstruct_ssp_payload(ssp_depth, ssp_speed, target_depth):
+    """构造响应中的声速剖面（reconstructDataVS）。
+
+    优先返回模型实际使用的 SSP 原始深度轴（HYCOM 为 DEPTH_GRID_M，例如
+    0/10/20…；自定义剖面为输入深度），而不是重采样到 TL 输出深度轴。否则
+    前端“当前使用的声速剖面”会显示成 TL 深度网格（0/36.16/72.33…），与后端
+    真正送入模型的 SSP 深度不一致。
+    """
+    depth = np.asarray(ssp_depth, dtype=np.float64).ravel()
+    speed = np.asarray(ssp_speed, dtype=np.float64).ravel()
+    if depth.size >= 2 and depth.size == speed.size and np.all(np.isfinite(depth)):
+        return {
+            "size": int(speed.size),
+            "x": _json_array(depth, 3),
+            "y": _json_array(speed, 4),
+        }
+    fallback = _resample_series(depth, speed, target_depth)
+    return {
+        "size": int(np.asarray(target_depth).size),
+        "x": _json_array(target_depth, 3),
+        "y": _json_array(fallback, 4),
+    }
+
+
 def _read_source_ssp(job_dir):
     try:
         with open(os.path.join(job_dir, "interactive_panels.json"), "r", encoding="utf-8") as stream:
@@ -2865,18 +2913,13 @@ def _build_3d_transmission_loss_response(job_dir, row, col, requested_sector, ca
         tl_rows.extend(_portal_tl_data_array(grid, land_columns, below_bottom, 4))
 
     ssp_depth, ssp_speed = _read_source_ssp(job_dir)
-    source_speed = _resample_series(ssp_depth, ssp_speed, target_depth)
     return {
         "calcFrequency": calc_frequency,
         "altitudeList": {
             "size": sector,
             "pairedDataVS": paired,
         },
-        "reconstructDataVS": {
-            "size": int(row),
-            "x": _json_array(target_depth, 3),
-            "y": _json_array(source_speed, 4),
-        },
+        "reconstructDataVS": _reconstruct_ssp_payload(ssp_depth, ssp_speed, target_depth),
         "loadingTlv": {
             "row": int(row),
             "col": int(col),

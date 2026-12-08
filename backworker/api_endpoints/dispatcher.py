@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import multiprocessing
+import threading
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -18,8 +19,10 @@ from ..compute_parallel import load_compute_parallel_config
 from .analyse_2d_rt_rd import handle as handle_analyse_2d_rt
 from .analyse_2d_rt_rd_dynamic import handle as handle_analyse_2d_rt_dynamic
 from .analyse_2d_tl_rd import handle as handle_analyse_2d_tl
+from .analyse_2d_tl_rd_dynamic import handle as handle_analyse_2d_tl_dynamic
 from .analyse_3d_rt_rd_dynamic import handle as handle_analyse_3d_rt_dynamic
 from .analyse_3d_tl_rd import handle as handle_analyse_3d_tl
+from .analyse_3d_tl_rd_dynamic import handle as handle_analyse_3d_tl_dynamic
 from .analyse_env_noise import handle as handle_environment_noise
 from .analyse_arctic_mixed_layer import handle as handle_arctic_mixed_layer
 from .analyse_mesoscale_eddy import handle as handle_mesoscale_eddy
@@ -68,11 +71,21 @@ SIGNAL_EXCESS_SLICE_PROCESS_COUNT = _COMPUTE_PARALLEL["SIGNAL_EXCESS_SLICE_PROCE
 SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS = _COMPUTE_PARALLEL["SIGNAL_EXCESS_SLICE_THREADS_PER_PROCESS"]
 SIGNAL_EXCESS_SLICE_EXECUTION_PROFILE = "signal-excess-slice"
 _ACOUSTIC_PLUGIN_MARKERS = ("TLRD", "RTRD", "ImpulseResponse")
+# 编排型接口自身负责把子任务提交到声学进程池，不能再被放进进程池 worker
+# 里执行（否则会从 worker 内嵌套使用同一进程池）。它们在主进程线程中运行，
+# 由 dispatcher 的进程池并发执行其子任务。
+_ORCHESTRATOR_PLUGINS = frozenset({
+    "Analyse3DTLRDDynamic",
+    "Analyse2DTLRDDynamic",
+})
 # These handlers only read configuration or remote metadata.  They must not
 # queue behind a long-running NetCDF/HDF5 operation.
 _NETCDF_FREE_PLUGINS = frozenset({"GetEnvDataSourceList", "FetchTimeToList"})
 _ACOUSTIC_PROCESS_POOL: ProcessPoolExecutor | None = None
 _SIGNAL_EXCESS_SLICE_PROCESS_POOL: ProcessPoolExecutor | None = None
+# 主进程线程也可能并发创建/淘汰进程池（普通声场入口与编排型接口共同触发），
+# 用一把线程锁保护全局池引用，避免重复创建多个进程池。
+_POOL_LOCK = threading.Lock()
 _ACOUSTIC_MP_CONTEXT = multiprocessing.get_context("spawn")
 # 由父进程创建，再通过 initializer 注入所有声场 worker。不要在 worker
 # 模块导入时各自创建，否则 Windows spawn 下不会得到同一把进程锁。
@@ -122,43 +135,47 @@ def _init_acoustic_worker(netcdf_read_lock) -> None:
 
 def _get_acoustic_process_pool() -> ProcessPoolExecutor:
     global _ACOUSTIC_PROCESS_POOL
-    if _ACOUSTIC_PROCESS_POOL is None:
-        _ACOUSTIC_PROCESS_POOL = ProcessPoolExecutor(
-            max_workers=ACOUSTIC_PROCESS_COUNT,
-            mp_context=_ACOUSTIC_MP_CONTEXT,
-            initializer=_init_acoustic_worker,
-            initargs=(_NETCDF_READ_LOCK,),
-        )
-    return _ACOUSTIC_PROCESS_POOL
+    with _POOL_LOCK:
+        if _ACOUSTIC_PROCESS_POOL is None:
+            _ACOUSTIC_PROCESS_POOL = ProcessPoolExecutor(
+                max_workers=ACOUSTIC_PROCESS_COUNT,
+                mp_context=_ACOUSTIC_MP_CONTEXT,
+                initializer=_init_acoustic_worker,
+                initargs=(_NETCDF_READ_LOCK,),
+            )
+        return _ACOUSTIC_PROCESS_POOL
 
 
 def _get_signal_excess_slice_process_pool() -> ProcessPoolExecutor:
     global _SIGNAL_EXCESS_SLICE_PROCESS_POOL
-    if _SIGNAL_EXCESS_SLICE_PROCESS_POOL is None:
-        _SIGNAL_EXCESS_SLICE_PROCESS_POOL = ProcessPoolExecutor(
-            max_workers=SIGNAL_EXCESS_SLICE_PROCESS_COUNT,
-            mp_context=_ACOUSTIC_MP_CONTEXT,
-            initializer=_init_acoustic_worker,
-            initargs=(_NETCDF_READ_LOCK,),
-        )
-    return _SIGNAL_EXCESS_SLICE_PROCESS_POOL
+    with _POOL_LOCK:
+        if _SIGNAL_EXCESS_SLICE_PROCESS_POOL is None:
+            _SIGNAL_EXCESS_SLICE_PROCESS_POOL = ProcessPoolExecutor(
+                max_workers=SIGNAL_EXCESS_SLICE_PROCESS_COUNT,
+                mp_context=_ACOUSTIC_MP_CONTEXT,
+                initializer=_init_acoustic_worker,
+                initargs=(_NETCDF_READ_LOCK,),
+            )
+        return _SIGNAL_EXCESS_SLICE_PROCESS_POOL
 
 
 def _discard_acoustic_process_pool(pool: ProcessPoolExecutor | None = None) -> None:
     global _ACOUSTIC_PROCESS_POOL
-    current = _ACOUSTIC_PROCESS_POOL
-    if current is None or (pool is not None and current is not pool):
-        return
-    _ACOUSTIC_PROCESS_POOL = None
+    with _POOL_LOCK:
+        current = _ACOUSTIC_PROCESS_POOL
+        if current is None or (pool is not None and current is not pool):
+            return
+        _ACOUSTIC_PROCESS_POOL = None
     current.shutdown(wait=False, cancel_futures=True)
 
 
 def _discard_signal_excess_slice_process_pool(pool: ProcessPoolExecutor | None = None) -> None:
     global _SIGNAL_EXCESS_SLICE_PROCESS_POOL
-    current = _SIGNAL_EXCESS_SLICE_PROCESS_POOL
-    if current is None or (pool is not None and current is not pool):
-        return
-    _SIGNAL_EXCESS_SLICE_PROCESS_POOL = None
+    with _POOL_LOCK:
+        current = _SIGNAL_EXCESS_SLICE_PROCESS_POOL
+        if current is None or (pool is not None and current is not pool):
+            return
+        _SIGNAL_EXCESS_SLICE_PROCESS_POOL = None
     current.shutdown(wait=False, cancel_futures=True)
 
 
@@ -168,6 +185,8 @@ atexit.register(_discard_signal_excess_slice_process_pool)
 PORTAL_HANDLERS: dict[str, PortalHandler] = {
     "Analyse2DTLRD": handle_analyse_2d_tl,
     "Analyse3DTLRD": handle_analyse_3d_tl,
+    "Analyse3DTLRDDynamic": handle_analyse_3d_tl_dynamic,
+    "Analyse2DTLRDDynamic": handle_analyse_2d_tl_dynamic,
     "Analyse2DRTRD": handle_analyse_2d_rt,
     "Analyse2DRTRDDynamic": handle_analyse_2d_rt_dynamic,
     "Analyse3DRTRDDynamic": handle_analyse_3d_rt_dynamic,
@@ -302,7 +321,11 @@ def _dispatch_signal_excess_slice(payload: Any, user_id: int | None = None):
 
 async def dispatch_async(payload: Any, user_id: int | None = None):
     """普通声场走 4×4；余量加密切面走专用 8×2；其他请求走轻量线程。"""
-    if not _requires_acoustic_process(_payload_plugin_name(payload)):
+    plugin_name = _payload_plugin_name(payload)
+    # 编排型接口在主进程线程运行，再由其把子任务并发提交到声学进程池。
+    if plugin_name in _ORCHESTRATOR_PLUGINS:
+        return await asyncio.to_thread(dispatch, payload, user_id)
+    if not _requires_acoustic_process(plugin_name):
         return await asyncio.to_thread(dispatch, payload, user_id)
 
     loop = asyncio.get_running_loop()
