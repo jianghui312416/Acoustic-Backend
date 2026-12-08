@@ -121,7 +121,8 @@ def prepare_common_task(
         raise ValueError("经度输入不合法，必须位于 -360 到 360°。")
     if grid_count < 3:
         raise ValueError("局部环境网格点数至少为 3。")
-    minimum_sections = 1 if str(params.get("calculation_mode", "3d")).lower() == "2d" else 3
+    # 3D 允许最少 2 个方位：信号余量留迹用两个反向方位拼出一张完整竖直切面。
+    minimum_sections = 1 if str(params.get("calculation_mode", "3d")).lower() == "2d" else 2
     if section_count < minimum_sections:
         raise ValueError(f"方位切面数量至少为 {minimum_sections}。")
 
@@ -238,7 +239,8 @@ def environment_settings(params: Mapping[str, Any], config: Mapping[str, Any]) -
 
 def bearing_angles(params: Mapping[str, Any]) -> np.ndarray:
     """根据公共任务参数生成去重的二维剖面方位角。"""
-    minimum = 1 if str(params.get("calculation_mode", "3d")).lower() == "2d" else 3
+    # 与校验保持一致：3D 允许最少 2 个方位（信号余量两反向切面）。
+    minimum = 1 if str(params.get("calculation_mode", "3d")).lower() == "2d" else 2
     count = max(minimum, int(params["section_count"]))
     start = float(params["beta_min"])
     stop = float(params["beta_max"])

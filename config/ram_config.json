@@ -2,8 +2,8 @@
   "_说明": "RAM 独立求解配置。标准 RAM 1.5 为压力释放海面；冰区接口保留冰厚输出，并在结果中标记该物理限制。",
   "CONFIG_VERSION": "2026.09.20-ram-v2",
   "N_2D_PROFILES": 21,
-  "TL_N_RANGE": 301,
-  "TL_N_RD": 101,
+  "TL_N_RANGE": 501,
+  "TL_N_RD": 201,
   "EXECUTABLES": {
     "RAM": "../ram.exe"
   },
