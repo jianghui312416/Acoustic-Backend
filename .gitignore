@@ -18,3 +18,4 @@ tests/*
 !tests/test_grid_waymark.py
 !tests/test_custom_ssp_environment.py
 .tmp/
+scripts/
