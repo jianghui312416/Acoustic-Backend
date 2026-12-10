@@ -24,7 +24,7 @@ def handle(payload):
             meta.get("plugin", PLUGIN_NAME),
         )
 
-        params, row, col, line_count = core._portal_2d_params(
+        params, _row, col, line_count = core._portal_2d_params(
             request_payload, include_line_count=True
         )
         apply_fixed_acoustic_model(params, "bellhop")
@@ -38,9 +38,6 @@ def handle(payload):
         # 从声源画到当前头位置，前端据此绘制随时间生长的完整声线。
         response = build_dynamic_ray_frames(
             ray_response, sound_speed=sound_speed, trail_ratio=0.0
-        )
-        response["transmissionLoss"] = core._build_2d_transmission_loss_response(
-            job_dir, row, col, params.get("freq_hz")
         )
         return response, job_id
 
