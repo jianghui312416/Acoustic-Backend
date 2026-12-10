@@ -114,6 +114,16 @@ def test_gebco_sections_use_at_most_450_m_spacing_and_block_behind_land():
     assert np.all(section["bottom_depth_m"][2:] == 1.0)
 
 
+def test_portal_section_exports_backend_terrain_mask():
+    payload = backend_worker._build_section_sampling({
+        "range_km": np.asarray([0.0, 0.45, 0.9]),
+        "bottom_depth_m": np.asarray([800.0, 1.0, 1.0]),
+    }, 3)
+
+    assert payload["terrainMask"] == [0, 1, 1]
+    assert payload["terrainSource"] == "GEBCO-bilinear-450m"
+
+
 def test_acquire_skips_profile_validation_and_prefetch_for_custom_ssp(tmp_path):
     topography_file = tmp_path / "topography.bin"
     topography_file.write_bytes(b"test")

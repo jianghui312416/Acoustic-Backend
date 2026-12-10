@@ -2346,10 +2346,13 @@ def _build_section_sampling(section, col):
     # 地形预处理（Bellhop）把陆地点设为 1 m 水深。门户输出中必须保留该
     # 采样位置，并用统一缺测值表示，不能删除该位置。
     bottom_for_output[np.isfinite(bottom) & (bottom <= 1.0 + 1.0e-9)] = np.nan
+    terrain_mask = (~np.isfinite(bottom)) | (bottom <= 1.0 + 1.0e-9)
     return {
         "size": int(col),
         "x": _json_array(target_range * 1000.0, 3),
         "y": _portal_data_array(bottom_for_output, 3),
+        "terrainMask": terrain_mask.astype(np.int8).tolist(),
+        "terrainSource": "GEBCO-bilinear-450m",
     }
 
 
@@ -2905,6 +2908,8 @@ def _build_3d_transmission_loss_response(job_dir, row, col, requested_sector, ca
             "size": int(col),
             "x": _json_array(range_m, 3),
             "y": _portal_data_array(bottom_for_output, 3),
+            "terrainMask": land_columns.astype(np.int8).tolist(),
+            "terrainSource": "GEBCO-bilinear-450m",
         })
         section = np.asarray(tl[:, isector, :], dtype=np.float64).T
         grid = _resample_tl(range_axis, depth_axis, section, target_range, target_depth)
