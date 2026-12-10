@@ -19,6 +19,10 @@ from scipy.interpolate import RegularGridInterpolator
 
 ProgressCallback = Callable[[str, str], None]
 
+# GEBCO bathymetry section resolution. Acoustic solver/output dimensions are
+# configured separately and intentionally remain unchanged.
+TERRAIN_SECTION_SPACING_M = 450.0
+
 
 class AcousticEnvironmentSource(Protocol):
     """公共环境模块需要的数据源能力。"""
@@ -338,6 +342,7 @@ class PreparedAcousticEnvironment:
             "source_index": source_offset + 1,
             "source_lat": float(point["lat"]),
             "source_lon": normalise_longitude(float(point["lon"])),
+            "topography": self.topography,
             "settings": dict(self.settings),
             "grid": grid,
             "environment": environment,
@@ -376,6 +381,9 @@ class PreparedAcousticEnvironment:
                 float(calculation_range_km),
                 count,
                 extra_range_km=float(extra_range_km),
+                topography=context.get("topography"),
+                source_lon=float(context["source_lon"]),
+                source_lat=float(context["source_lat"]),
             )
             if not context["environment"].get("custom_ssp_applied"):
                 section = apply_custom_ssp(section, self.settings.get("custom_ssp"))
@@ -421,6 +429,54 @@ def range_samples(
     return np.concatenate((requested, extension, np.asarray([extended_end], dtype=np.float64)))
 
 
+def terrain_range_samples(
+    calculation_range_km: float,
+    extra_range_km: float = 0.0,
+    spacing_m: float = TERRAIN_SECTION_SPACING_M,
+) -> np.ndarray:
+    """Build a terrain axis with exact radius/guard endpoints and <= spacing."""
+    calculation = float(calculation_range_km)
+    extra = float(extra_range_km)
+    spacing_km = float(spacing_m) / 1000.0
+    if not math.isfinite(calculation) or calculation <= 0.0:
+        raise ValueError("calculation_range_km must be positive and finite")
+    if not math.isfinite(extra) or extra < 0.0:
+        raise ValueError("extra_range_km must be non-negative and finite")
+    if not math.isfinite(spacing_km) or spacing_km <= 0.0:
+        raise ValueError("terrain spacing must be positive and finite")
+    core_count = max(2, int(math.ceil(calculation / spacing_km)) + 1)
+    core = np.linspace(0.0, calculation, core_count, dtype=np.float64)
+    if extra == 0.0:
+        return core
+    guard_count = max(2, int(math.ceil(extra / spacing_km)) + 1)
+    guard = np.linspace(calculation, calculation + extra, guard_count, dtype=np.float64)
+    return np.concatenate((core, guard[1:]))
+
+
+def _bearing_lonlat(
+    source_lon: float,
+    source_lat: float,
+    bearing_deg: float,
+    distance_m: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorised great-circle destination coordinates for a bearing slice."""
+    angular = np.asarray(distance_m, dtype=np.float64) / 6371008.8
+    bearing = math.radians(float(bearing_deg))
+    lon1 = math.radians(float(source_lon))
+    lat1 = math.radians(float(source_lat))
+    sin_lat2 = (
+        math.sin(lat1) * np.cos(angular)
+        + math.cos(lat1) * np.sin(angular) * math.cos(bearing)
+    )
+    lat2 = np.arcsin(np.clip(sin_lat2, -1.0, 1.0))
+    lon2 = lon1 + np.arctan2(
+        math.sin(bearing) * np.sin(angular) * math.cos(lat1),
+        np.cos(angular) - math.sin(lat1) * np.sin(lat2),
+    )
+    lon = (np.rad2deg(lon2) + 180.0) % 360.0 - 180.0
+    return lon, np.rad2deg(lat2)
+
+
 def sample_2d_slice(
     grid: Mapping[str, Any],
     environment: Mapping[str, Any],
@@ -431,9 +487,18 @@ def sample_2d_slice(
     calculation_range_km: float,
     profile_count: int,
     extra_range_km: float = 0.0,
+    *,
+    topography: Any | None = None,
+    source_lon: float | None = None,
+    source_lat: float | None = None,
+    terrain_spacing_m: float = TERRAIN_SECTION_SPACING_M,
 ) -> Dict[str, Any]:
     """从区域环境场采样一个与求解器无关的二维方位剖面。"""
-    ranges = range_samples(calculation_range_km, profile_count, extra_range_km)
+    ranges = (
+        range_samples(calculation_range_km, profile_count, extra_range_km)
+        if topography is None
+        else terrain_range_samples(calculation_range_km, extra_range_km, terrain_spacing_m)
+    )
     angle = math.radians(float(bearing_deg))
     x = ranges * math.sin(angle)
     y = ranges * math.cos(angle)
@@ -461,6 +526,24 @@ def sample_2d_slice(
     bottom = sample(bathymetry["depth_m"])
     surface_depth = -sample(altimetry["elevation_m"])
     land = sample(np.asarray(bathymetry["land_mask"], dtype=np.float64), method="nearest") >= 0.5
+    terrain_source = "environment-grid"
+    if topography is not None:
+        if source_lon is None or source_lat is None:
+            raise ValueError("450 m GEBCO terrain sampling requires source_lon/source_lat")
+        lon, lat = _bearing_lonlat(
+            float(source_lon), float(source_lat), float(bearing_deg), ranges * 1000.0
+        )
+        elevation = np.asarray(topography.sample(lon, lat), dtype=np.float64)
+        known_ocean = np.isfinite(elevation) & (elevation < 0.0)
+        sampled_land = np.isfinite(elevation) & (elevation >= 0.0)
+        bottom[known_ocean] = -elevation[known_ocean]
+        bottom[sampled_land] = 1.0
+        land = sampled_land
+        land_indices = np.flatnonzero(land)
+        if land_indices.size:
+            land[int(land_indices[0]):] = True
+            bottom[land] = 1.0
+        terrain_source = f"GEBCO-bilinear-{float(terrain_spacing_m):g}m"
     model_depth = float(np.asarray(environment["depth_m"], dtype=np.float64)[-1])
     bottom = np.clip(bottom, 1.0, model_depth)
     surface_depth = np.where(np.isfinite(surface_depth), surface_depth, 0.0)
@@ -483,6 +566,7 @@ def sample_2d_slice(
         "bottom_depth_m": bottom,
         "surface_depth_m": surface_depth,
         "land_mask": land,
+        "terrain_profile_source": terrain_source,
         "bottom_geoacoustics": {
             "mode": str(bottom_geoacoustics["mode"]),
             "source": str(bottom_geoacoustics["source"]),

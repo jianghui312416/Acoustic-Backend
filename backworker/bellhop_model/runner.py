@@ -1352,11 +1352,16 @@ def _sample_2d_slice(
     calculation_range_km: float,
     profile_count: int,
     extra_range_km: float = 0.0,
+    topography: TopographyReader | None = None,
 ) -> Dict[str, Any]:
     """沿声源中心的某个方位，从三维环境场采样出二维剖面。"""
-    from ..acoustic_environment import range_samples
+    from ..acoustic_environment import range_samples, terrain_range_samples, _bearing_lonlat
 
-    ranges = range_samples(calculation_range_km, profile_count, extra_range_km)
+    ranges = (
+        range_samples(calculation_range_km, profile_count, extra_range_km)
+        if topography is None
+        else terrain_range_samples(calculation_range_km, extra_range_km)
+    )
     angle = math.radians(float(bearing_deg))
     # 参数 bearing_deg 是导航方位角：0° 指北，顺时针增大。
     # 环境网格中 x 表示东、y 表示北，所以东向分量是 sin(bearing)，不是 cos(bearing)。
@@ -1383,6 +1388,23 @@ def _sample_2d_slice(
     bottom = sample(bathymetry["depth_m"])
     surface_depth = -sample(altimetry["elevation_m"])
     land = sample(np.asarray(bathymetry["land_mask"], dtype=np.float64), method="nearest") >= 0.5
+    terrain_source = "environment-grid"
+    if topography is not None:
+        lon, lat = _bearing_lonlat(
+            float(grid["source_lon"]), float(grid["source_lat"]),
+            float(bearing_deg), ranges * 1000.0,
+        )
+        elevation = np.asarray(topography.sample(lon, lat), dtype=np.float64)
+        known_ocean = np.isfinite(elevation) & (elevation < 0.0)
+        sampled_land = np.isfinite(elevation) & (elevation >= 0.0)
+        bottom[known_ocean] = -elevation[known_ocean]
+        bottom[sampled_land] = 1.0
+        land = sampled_land
+        land_indices = np.flatnonzero(land)
+        if land_indices.size:
+            land[int(land_indices[0]):] = True
+            bottom[land] = 1.0
+        terrain_source = "GEBCO-bilinear-450m"
     model_depth = float(environment["depth_m"][-1])
     bottom = np.clip(bottom, 1.0, model_depth)
     surface_depth = np.where(np.isfinite(surface_depth), surface_depth, 0.0)
@@ -1406,6 +1428,7 @@ def _sample_2d_slice(
         "bottom_depth_m": bottom,
         "surface_depth_m": surface_depth,
         "land_mask": land,
+        "terrain_profile_source": terrain_source,
         "bottom_geoacoustics": {
             "mode": str(bottom_geoacoustics["mode"]),
             "source": str(bottom_geoacoustics["source"]),
@@ -1423,7 +1446,10 @@ def _apply_requested_terrain_profile(
     model_depth_m: float,
 ) -> Dict[str, Any]:
     """用客户端沿当前方位采样的数字地球地形覆盖二维 Bellhop 海底边界。"""
-    if not terrain_profile:
+    # The backend GEBCO 450 m section is authoritative. Keep accepting the
+    # legacy client profile for compatibility, but only use it as a fallback
+    # when no backend terrain section was attached.
+    if not terrain_profile or str(section.get("terrain_profile_source", "")).startswith("GEBCO-"):
         return section
     distances = np.asarray(terrain_profile.get("distance_m"), dtype=np.float64)
     elevations = np.asarray(terrain_profile.get("elevation_m"), dtype=np.float64)
@@ -2206,6 +2232,7 @@ def _run_2d_bearing(
     bathymetry: Dict[str, Any],
     altimetry: Dict[str, Any],
     bottom_geoacoustics: Dict[str, Any],
+    topography: TopographyReader,
     calculation_radius_km: float,
     tl_depth_max_m: float,
     progress: Callable[[str, str], None],
@@ -2219,6 +2246,7 @@ def _run_2d_bearing(
         grid, environment, bathymetry, altimetry, bottom_geoacoustics, bearing_deg,
         calculation_radius_km, int(settings["n_2d_profiles"]),
         extra_range_km=profile_extra,
+        topography=topography,
     )
     section = _apply_requested_terrain_profile(
         section,
@@ -2880,6 +2908,7 @@ def _prepare_source_context(
         "bathymetry": bathymetry,
         "altimetry": altimetry,
         "bottom_geoacoustics": bottom_geoacoustics,
+        "topography": topo,
         "calculation_radius_km": calculation_radius_km,
         "tl_depth_max_m": tl_depth_max,
         "bearings": bearings,
@@ -2929,6 +2958,7 @@ def _run_prepared_bearing(
         context["bathymetry"],
         context["altimetry"],
         context["bottom_geoacoustics"],
+        context["topography"],
         context["calculation_radius_km"],
         context["tl_depth_max_m"],
         bearing_progress,
@@ -3014,10 +3044,16 @@ def _finalise_source_context(context: Dict[str, Any]) -> Dict[str, Any]:
         rays = bellhop_results.reclassify_ray_reflections(
             rays, grid["x_rel_axis_km"], grid["y_rel_axis_km"], bathymetry["depth_m"]
         )
-    bottom_polar = bellhop_results.sample_bottom_polar(
-        grid["x_rel_axis_km"], grid["y_rel_axis_km"], bathymetry["depth_m"],
-        bearings, first_range,
-    )
+    # Preserve the authoritative 450 m GEBCO bearing profiles when mapping
+    # bathymetry onto the unchanged TL output range grid.
+    bottom_polar = np.stack([
+        np.interp(
+            first_range,
+            np.asarray(item["profile_range_km"], dtype=np.float64),
+            np.asarray(item["profile_bottom_depth_m"], dtype=np.float64),
+        )
+        for item in sections
+    ], axis=0)
     centre_y = int(np.abs(grid["y_rel_axis_km"]).argmin())
     centre_x = int(np.abs(grid["x_rel_axis_km"]).argmin())
     result = {
@@ -3533,6 +3569,7 @@ def run(
                 context["bathymetry"],
                 context["altimetry"],
                 context["bottom_geoacoustics"],
+                context["topography"],
                 context["calculation_radius_km"],
                 context["tl_depth_max_m"],
                 notify,

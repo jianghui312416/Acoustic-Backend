@@ -28,6 +28,15 @@ class _FlatTopography:
         return np.full(np.asarray(lon).shape, -1300.0, dtype=np.float64)
 
 
+class _IslandTopography:
+    def sample(self, lon, _lat):
+        elevation = np.full(np.asarray(lon).shape, -800.0, dtype=np.float64)
+        if elevation.size >= 4:
+            elevation[2] = 25.0
+            elevation[3:] = -900.0
+        return elevation
+
+
 def _grid():
     lon, lat = np.meshgrid(np.asarray([120.0, 120.1]), np.asarray([30.0, 30.1]))
     return {
@@ -71,6 +80,38 @@ def test_custom_ssp_shared_environment_does_not_read_hycom():
     assert environment["depth_m"][-1] == 1300.0
     assert np.all(environment["sound_speed_mps"][:2, :, :] == np.asarray([1500.0, 1480.0])[:, None, None])
     assert bathymetry["source_bottom_depth_m"] == 1300.0
+
+
+def test_gebco_sections_use_at_most_450_m_spacing_and_block_behind_land():
+    ranges = acoustic_environment.terrain_range_samples(2.0, 0.5)
+    assert ranges[-1] == 2.5
+    assert 2.0 in ranges
+    assert np.max(np.diff(ranges)) <= 0.45 + 1.0e-12
+
+    grid = _grid()
+    environment = {
+        "depth_m": np.asarray([0.0, 2000.0]),
+        "sound_speed_mps": np.full((2, 2, 2), 1500.0),
+    }
+    bathymetry = {
+        "depth_m": np.full((2, 2), 1000.0),
+        "land_mask": np.zeros((2, 2), dtype=bool),
+    }
+    altimetry = {"elevation_m": np.zeros((2, 2))}
+    bottom_geoacoustics = {
+        "mode": "fixed", "source": "test", "interpolation": "linear",
+        "fields": {},
+    }
+    section = acoustic_environment.sample_2d_slice(
+        grid, environment, bathymetry, altimetry, bottom_geoacoustics,
+        90.0, 2.0, 3,
+        topography=_IslandTopography(), source_lon=120.05, source_lat=30.05,
+    )
+
+    assert section["terrain_profile_source"] == "GEBCO-bilinear-450m"
+    assert np.max(np.diff(section["range_km"])) <= 0.45 + 1.0e-12
+    assert np.all(section["land_mask"][2:])
+    assert np.all(section["bottom_depth_m"][2:] == 1.0)
 
 
 def test_acquire_skips_profile_validation_and_prefetch_for_custom_ssp(tmp_path):
