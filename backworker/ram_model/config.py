@@ -14,6 +14,49 @@ MODULE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_FILE = MODULE_DIR.parent.parent / "config" / "ram_config.json"
 
 
+def step_limits(model: Mapping[str, Any], frequency_hz: Optional[float] = None) -> tuple[float, float]:
+    """返回 RAM 的距离/深度计算步长上限。
+
+    配置值为 0 时使用 PyRAM 常用的频率自适应规则：
+    ``dr = Np * c_ref / f``，``dz = 0.1 * c_ref / f``。
+    """
+    frequency = _finite(
+        model.get("FREQUENCY_HZ") if frequency_hz is None else frequency_hz,
+        "MODEL.FREQUENCY_HZ",
+    )
+    reference_speed = _finite(model.get("REFERENCE_SOUND_SPEED_MPS"), "MODEL.REFERENCE_SOUND_SPEED_MPS")
+    pade_terms = _integer(model.get("PADE_TERMS"), "MODEL.PADE_TERMS")
+    if frequency <= 0.0 or reference_speed <= 0.0:
+        raise ValueError("MODEL.FREQUENCY_HZ 和 MODEL.REFERENCE_SOUND_SPEED_MPS 必须为正数。")
+    range_step = (
+        pade_terms * reference_speed / frequency
+        if bool(model.get("_RANGE_STEP_AUTO"))
+        else _finite(model.get("RANGE_STEP_M"), "MODEL.RANGE_STEP_M")
+    )
+    depth_step = (
+        0.1 * reference_speed / frequency
+        if bool(model.get("_DEPTH_STEP_AUTO"))
+        else _finite(model.get("DEPTH_STEP_M"), "MODEL.DEPTH_STEP_M")
+    )
+    return float(range_step), float(depth_step)
+
+
+def _resolve_automatic_steps(config: MutableMapping[str, Any]) -> None:
+    """把步长 0 转换为当前配置频率对应的正数，并保留自动标记。"""
+    model = config.get("MODEL")
+    if not isinstance(model, MutableMapping):
+        return
+    range_value = _finite(model.get("RANGE_STEP_M"), "MODEL.RANGE_STEP_M")
+    depth_value = _finite(model.get("DEPTH_STEP_M"), "MODEL.DEPTH_STEP_M")
+    model["_RANGE_STEP_AUTO"] = range_value == 0.0
+    model["_DEPTH_STEP_AUTO"] = depth_value == 0.0
+    if range_value < 0.0 or depth_value < 0.0:
+        raise ValueError("MODEL.RANGE_STEP_M 和 MODEL.DEPTH_STEP_M 不能为负数。")
+    range_step, depth_step = step_limits(model)
+    model["RANGE_STEP_M"] = range_step
+    model["DEPTH_STEP_M"] = depth_step
+
+
 def _deep_merge(target: MutableMapping[str, Any], override: Mapping[str, Any]) -> None:
     """递归合并配置覆盖值，并保护调用方传入的对象不被修改。"""
     for key, value in override.items():
@@ -139,6 +182,7 @@ def load_config(
         config = json.load(stream)
     if overrides:
         _deep_merge(config, overrides)
+    _resolve_automatic_steps(config)
     executables = config.get("EXECUTABLES")
     output = config.get("OUTPUT")
     if not isinstance(executables, MutableMapping) or not isinstance(output, MutableMapping):

@@ -66,9 +66,11 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ValueError("BELLHOP_CXX 不能为空。")
     if not str(config.get("BELLHOP_CXX3d") or "").strip():
         raise ValueError("BELLHOP_CXX3d 不能为空。")
-    for key in ("PADDING_KM", "BOX_GUARD_KM", "TRACE_EXTRA_KM", "STEP_M", "MAX_WAIT_TIME"):
+    for key in ("PADDING_KM", "BOX_GUARD_KM", "TRACE_EXTRA_KM", "MAX_WAIT_TIME"):
         if _finite(config.get(key), key) <= 0.0:
             raise ValueError(f"{key} 必须为正数。")
+    if _finite(config.get("STEP_M"), "STEP_M") < 0.0:
+        raise ValueError("STEP_M 不能为负数（0 表示由 Bellhop 自动选择步长）。")
     for key in ("N_ALPHA", "N_RANGE", "N_RD", "TL_N_RANGE", "TL_N_RD", "MAX_2D_WORKERS"):
         _positive_integer(config.get(key), key)
     if any(int(config[key]) < 2 for key in ("N_RANGE", "N_RD", "TL_N_RANGE", "TL_N_RD")):

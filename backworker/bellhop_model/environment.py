@@ -145,6 +145,15 @@ def write_boundary_file(
     return target
 
 
+
+TL_RUN_TYPES = frozenset({"I", "C", "S"})
+
+
+def beam_count_for_run(run_type: str, configured_count: int) -> int:
+    """传播损失始终交给 Bellhop 自动选择声束数；声线计算保留用户设置。"""
+    return 0 if str(run_type).strip().upper() in TL_RUN_TYPES else int(configured_count)
+
+
 def write_environment_file(
     path: str | Path,
     params: Mapping[str, Any],
@@ -207,7 +216,7 @@ def write_environment_file(
         str(range_count),
         f"{settings['receiver_range_min_km']:.6f} {calculation_radius_km:.6f} /",
         f"'{run_type.upper()}{settings['beam_type']}'",
-        str(settings["n_alpha"]),
+        str(beam_count_for_run(run_type, settings["n_alpha"])),
         f"{float(params['alpha_min']):.3f} {float(params['alpha_max']):.3f} /",
         f"{settings['step_m']:.3f} {model_depth + settings['zbox_margin_m']:.3f} {ray_box_km:.6f}",
     ])

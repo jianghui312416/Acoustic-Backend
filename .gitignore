@@ -17,5 +17,7 @@ tests/*
 !tests/test_workspace_api.py
 !tests/test_grid_waymark.py
 !tests/test_custom_ssp_environment.py
+!tests/test_solver_step_config.py
+!tests/test_environment_density.py
 .tmp/
 scripts/

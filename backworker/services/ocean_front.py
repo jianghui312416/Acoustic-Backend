@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from .seawater_density import sigma0
 from scipy.ndimage import (
     binary_closing,
     binary_dilation,
@@ -276,37 +277,6 @@ def detect_fronts(
         "resolution_deg": resolution,
         "sobel_half_n": sobel_half,
     }
-
-
-def sigma0(
-    temperature: np.ndarray,
-    salinity: np.ndarray,
-    longitude: np.ndarray,
-    latitude: np.ndarray,
-) -> np.ndarray:
-    """Return surface potential-density anomaly (kg/m3), with EOS-80 fallback."""
-    temperature = np.asarray(temperature, dtype=np.float64)
-    salinity = np.asarray(salinity, dtype=np.float64)
-    try:
-        import gsw  # type: ignore
-
-        lon2d, lat2d = np.meshgrid(longitude, latitude)
-        pressure = gsw.p_from_z(np.zeros_like(lat2d), lat2d)
-        absolute_salinity = gsw.SA_from_SP(salinity, pressure, lon2d, lat2d)
-        conservative_temperature = gsw.CT_from_t(
-            absolute_salinity, temperature, pressure
-        )
-        return np.asarray(gsw.sigma0(absolute_salinity, conservative_temperature))
-    except ImportError:
-        t = temperature
-        s = np.maximum(salinity, 0.0)
-        rho_w = (
-            999.842594 + 6.793952e-2 * t - 9.095290e-3 * t**2
-            + 1.001685e-4 * t**3 - 1.120083e-6 * t**4 + 6.536332e-9 * t**5
-        )
-        a = 0.824493 - 4.0899e-3 * t + 7.6438e-5 * t**2 - 8.2467e-7 * t**3 + 5.3875e-9 * t**4
-        b = -5.72466e-3 + 1.0227e-4 * t - 1.6546e-6 * t**2
-        return rho_w + a * s + b * s**1.5 + 4.8314e-4 * s**2 - 1000.0
 
 
 def _neighbours(pixel: tuple[int, int], pixels: set[tuple[int, int]]) -> list[tuple[int, int]]:

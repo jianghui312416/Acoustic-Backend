@@ -72,6 +72,7 @@ from backworker import config_loader
 from backworker import acoustic_environment
 from backworker import acoustic_model_dispatcher
 from backworker.services import bellhop3d_ray
+from backworker.services import seawater_density
 from backworker.array_fusion_service import ArrayFusionSession, serve_array_fusion_websocket
 from backworker.signal_transmission_service import serve_signal_transmission_websocket
 from backworker.static_communication_link import (
@@ -3234,6 +3235,32 @@ def _env_read_query_profiles(
             sound_depth[:, None],
         )
         return sound_depth, values
+    if data_type == "DT_ENV_DENS":
+        temp_depth, temperature = _env_read_query_profiles(
+            lon_arr, lat_arr, "DT_ENV_TEMP", time_value,
+            target_depth=target_depth, data_source=data_source,
+            allow_large_region=allow_large_region,
+            native_depth=native_depth,
+        )
+        density_depth = np.asarray(temp_depth, dtype=np.float64)
+        _, salinity = _env_read_query_profiles(
+            lon_arr, lat_arr, "DT_ENV_SALT", time_value,
+            target_depth=density_depth, data_source=data_source,
+            allow_large_region=allow_large_region,
+        )
+        temperature = np.asarray(temperature, dtype=np.float64)
+        finite_temperature = np.isfinite(temperature)
+        if np.any(finite_temperature) and float(np.nanmedian(temperature)) > 100.0:
+            temperature = temperature.copy()
+            temperature[finite_temperature] -= 273.15
+        values = seawater_density.potential_density_profiles(
+            temperature,
+            np.asarray(salinity, dtype=np.float64),
+            density_depth,
+            lon_arr,
+            lat_arr,
+        )
+        return density_depth, values
     kind_by_data_type = {
         "DT_ENV_TEMP": "temperature",
         "DT_ENV_SALT": "salinity",

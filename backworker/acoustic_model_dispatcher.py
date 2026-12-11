@@ -23,7 +23,7 @@ from backworker.kraken_model import adapter as kraken_adapter
 from backworker.kraken_model.config import load_config as load_kraken_config
 from backworker.kraken_model.results import load_field_result
 from backworker.kraken_model.runner import KrakenRunner
-from backworker.ram_model.config import load_config as load_ram_config
+from backworker.ram_model.config import load_config as load_ram_config, step_limits as ram_step_limits
 from backworker.ram_model.results import read_tl_grid
 from backworker.ram_model.runner import RamRunner
 
@@ -271,15 +271,19 @@ def _ram_native_grid_model(
         calculation_step = output_spacing / decimation
         return calculation_step, decimation
 
+    configured_range_step, configured_depth_step = ram_step_limits(
+        model,
+        float(params["freq_hz"]),
+    )
     range_step, range_decimation = axis_settings(
         maximum_range,
         range_count,
-        float(model["RANGE_STEP_M"]),
+        configured_range_step,
     )
     depth_step, depth_decimation = axis_settings(
         maximum_depth,
         depth_count,
-        float(model["DEPTH_STEP_M"]),
+        configured_depth_step,
     )
     return {
         "RANGE_STEP_M": range_step,
