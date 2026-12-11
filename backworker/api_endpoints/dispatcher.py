@@ -38,7 +38,6 @@ from .get_env_data_route import handle as handle_env_data_route
 from .get_env_data_station import handle as handle_env_data_station
 from .get_realtime_ais import handle as handle_realtime_ais
 from .get_regional_weather_forecast import handle as handle_regional_weather_forecast
-from .get_regional_ocean_current import handle as handle_regional_ocean_current
 from .get_seafloor_features import handle as handle_seafloor_features
 from .get_weather_forecast import handle as handle_weather_forecast
 from .ice_2d_rt import handle as handle_ice_2d_rt
@@ -219,7 +218,6 @@ PORTAL_HANDLERS: dict[str, PortalHandler] = {
     "AnalyseForecastEnvironmentNoise": handle_forecast_environment_noise,
     "GetRegionalWeatherForecast": handle_regional_weather_forecast,
     "AnalyseRegionalForecastEnvironmentNoise": handle_regional_forecast_environment_noise,
-    "GetRegionalOceanCurrent": handle_regional_ocean_current,
     "GetSeafloorFeatures": handle_seafloor_features,
 }
 

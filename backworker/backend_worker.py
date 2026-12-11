@@ -3210,8 +3210,9 @@ def _env_read_query_profiles(
     target_depth=None,
     data_source="HYCOM",
     allow_large_region=False,
+    native_depth=False,
 ):
-    """温盐/声速走 HYCOM；底质可按 DATA_CATALOG 开关读本地文件。"""
+    """读取/插值 HYCOM 剖面；可按 DATA_CATALOG 读取本地文件。"""
     lon_arr = np.asarray(lon, dtype=np.float64)
     lat_arr = np.asarray(lat, dtype=np.float64)
     if data_type == "DT_ENV_SOUND":
@@ -3219,6 +3220,7 @@ def _env_read_query_profiles(
             lon_arr, lat_arr, "DT_ENV_TEMP", time_value,
             target_depth=target_depth, data_source=data_source,
             allow_large_region=allow_large_region,
+            native_depth=native_depth,
         )
         sound_depth = np.asarray(temp_depth, dtype=np.float64)
         _, salinity = _env_read_query_profiles(
@@ -3236,6 +3238,8 @@ def _env_read_query_profiles(
         "DT_ENV_TEMP": "temperature",
         "DT_ENV_SALT": "salinity",
         "DT_ENV_ICE_THICKNESS": "ice",
+        "DT_ENV_CURRENT_U": "current_u",
+        "DT_ENV_CURRENT_V": "current_v",
     }
     source_kind = kind_by_data_type.get(data_type)
     source_mode = (
@@ -3290,6 +3294,10 @@ def _env_read_query_profiles(
                 if data_type == "DT_ENV_SALT"
                 else reader.ice_tag
                 if data_type == "DT_ENV_ICE_THICKNESS"
+                else reader.current_u_tag
+                if data_type == "DT_ENV_CURRENT_U"
+                else reader.current_v_tag
+                if data_type == "DT_ENV_CURRENT_V"
                 else data_type
             )
             read_region = getattr(reader, "read_profile_region", None)
@@ -3305,11 +3313,17 @@ def _env_read_query_profiles(
         source_depth = source_depth[np.isfinite(source_depth)]
         if not source_depth.size:
             raise ValueError("数据文件缺少有效深度轴。")
-        depth = (
-            np.asarray(target_depth, dtype=np.float64)
-            if target_depth is not None
-            else _env_depth_axis(source_depth)
-        )
+        if native_depth:
+            # z=-1 时使用源数据自带的全部深度层，而不是配置的标准深度网格。
+            depth = np.unique(source_depth[source_depth >= 0.0])
+            if not depth.size:
+                raise ValueError("数据文件缺少有效的非负深度层。")
+        else:
+            depth = (
+                np.asarray(target_depth, dtype=np.float64)
+                if target_depth is not None
+                else _env_depth_axis(source_depth)
+            )
         values = _env_profile_cube_to_queries(cube, depth, lon_arr, lat_arr)
     except (FileNotFoundError, KeyError, ValueError) as exc:
         raise PortalRequestError(f"环境数据 {data_type} 读取失败：{exc}") from exc
@@ -3478,43 +3492,72 @@ def _build_env_region_response(request_payload):
     lat_axis = np.linspace(request_payload["bottomLeftY"], request_payload["topRightY"], row, dtype=np.float64)
     lon_grid, lat_grid = np.meshgrid(lon_axis, lat_axis)
 
-    # 先探测字段是否带深度轴；二维标量场按单层数据返回，不要求 z=0。
-    probe_depth, _ = _env_read_query_profiles(
-        np.asarray([request_payload["bottomLeftX"]]),
-        np.asarray([request_payload["bottomLeftY"]]),
-        request_payload["dataType"],
-        request_payload["time"],
-        data_source=request_payload["dataSource"],
-    )
-    target_depth = (
-        probe_depth.copy()
-        if len(probe_depth) == 1
-        else _env_single_depth_axis(request_payload["z"], probe_depth)
-    )
-    _, values = _env_read_query_profiles(
-        lon_grid.ravel(), lat_grid.ravel(),
-        request_payload["dataType"], request_payload["time"], target_depth,
-        data_source=request_payload["dataSource"],
-        allow_large_region=True,
-    )
-    grid = values[0].reshape(row, col)
+    z_value = request_payload.get("z")
+    all_depths = z_value is not None and float(z_value) < 0.0
+    if all_depths:
+        # z=-1：返回源数据自带深度轴的全部深度层。
+        depth, values = _env_read_query_profiles(
+            lon_grid.ravel(), lat_grid.ravel(),
+            request_payload["dataType"], request_payload["time"],
+            target_depth=None,
+            data_source=request_payload["dataSource"],
+            allow_large_region=True,
+            native_depth=True,
+        )
+        target_depth = np.asarray(depth, dtype=np.float64)
+        grid = np.asarray(values, dtype=np.float64).reshape(len(target_depth), row, col)
+    else:
+        # 先探测字段是否带深度轴；二维标量场按单层数据返回。
+        probe_depth, _ = _env_read_query_profiles(
+            np.asarray([request_payload["bottomLeftX"]]),
+            np.asarray([request_payload["bottomLeftY"]]),
+            request_payload["dataType"],
+            request_payload["time"],
+            data_source=request_payload["dataSource"],
+        )
+        single_z = 0.0 if z_value is None else float(z_value)
+        target_depth = (
+            probe_depth.copy()
+            if len(probe_depth) == 1
+            else _env_single_depth_axis(single_z, probe_depth)
+        )
+        _, values = _env_read_query_profiles(
+            lon_grid.ravel(), lat_grid.ravel(),
+            request_payload["dataType"], request_payload["time"], target_depth,
+            data_source=request_payload["dataSource"],
+            allow_large_region=True,
+        )
+        grid = np.asarray(values, dtype=np.float64).reshape(len(target_depth), row, col)
+
     invalid_locations = _env_invalid_location_mask(
         lon_grid, lat_grid, request_payload["dataSource"], request_payload["time"]
     )
     if request_payload["dataType"] == "DT_ENV_ICE_THICKNESS":
         # 与站点冰厚接口保持一致：有效水域里冰厚缺测（HYCOM 开阔水域填充值）
         # 表示无冰，返回 0 m；只有陆地/缺测地形才保留门户缺测标记 9999。
-        open_water_missing = (~invalid_locations) & (
+        open_water_missing = (~invalid_locations[None, :, :]) & (
             ~np.isfinite(grid) | (np.abs(grid - PORTAL_INVALID_DATA_VALUE) < 1e-6)
         )
         grid = np.where(open_water_missing, 0.0, grid)
-    grid[invalid_locations] = np.nan
+    grid[:, invalid_locations] = np.nan
+    depths = [float(value) for value in np.asarray(target_depth).ravel()]
+    if len(depths) <= 1:
+        return {
+            "row": int(row),
+            "col": int(col),
+            "size": int(row) * int(col),
+            "depths_m": depths,
+            # data 包含 row 个子数组，每个子数组包含 col 个值；
+            # 陆地或缺测位置保留在原网格位置并填入 9999.0。
+            "data": _portal_data_array(grid[0], 4),
+        }
     return {
         "row": int(row),
         "col": int(col),
-        "size": int(row) * int(col),
-        # data 包含 row 个子数组，每个子数组包含 col 个值；
-        # 陆地或缺测位置保留在原网格位置并填入 9999.0。
+        "size": int(grid.size),
+        "depth_count": int(len(depths)),
+        "depths_m": depths,
+        # data 为 [深度层][row][col] 三维数组，陆地/缺测填 9999.0。
         "data": _portal_data_array(grid, 4),
     }
 
@@ -3537,7 +3580,6 @@ from backworker.api_endpoints.get_regional_weather_forecast import create_router
 from backworker.api_endpoints.get_realtime_ais import create_router as _create_realtime_ais_router
 from backworker.api_endpoints.analyse_forecast_environment_noise import create_router as _create_forecast_environment_noise_router
 from backworker.api_endpoints.analyse_regional_forecast_environment_noise import create_router as _create_regional_forecast_environment_noise_router
-from backworker.api_endpoints.get_regional_ocean_current import create_router as _create_regional_ocean_current_router
 from backworker.api_endpoints.get_seafloor_features import create_router as _create_seafloor_features_router
 from backworker.api_endpoints import local_fields as _local_fields
 
@@ -3576,7 +3618,6 @@ app.include_router(_create_regional_weather_forecast_router())
 app.include_router(_create_realtime_ais_router())
 app.include_router(_create_forecast_environment_noise_router())
 app.include_router(_create_regional_forecast_environment_noise_router())
-app.include_router(_create_regional_ocean_current_router())
 app.include_router(_create_seafloor_features_router())
 app.include_router(_local_fields.router)
 
@@ -5278,7 +5319,6 @@ _FRONTEND_ROUTE_PATHS = {
     "/GetRealtimeAISTrack",
     "/AnalyseForecastEnvironmentNoise",
     "/AnalyseRegionalForecastEnvironmentNoise",
-    "/GetRegionalOceanCurrent",
     "/GetSeafloorFeatures",
     "/api/gebco",
     "/api/era5/wind",

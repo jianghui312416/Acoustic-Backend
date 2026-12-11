@@ -54,6 +54,5 @@ PORTAL_PLUGIN_SN_MAP: dict[str, int] = {
     "AnalyseForecastEnvironmentNoise": 148,
     "GetRegionalWeatherForecast": 149,
     "AnalyseRegionalForecastEnvironmentNoise": 150,
-    "GetRegionalOceanCurrent": 151,
     "GetSeafloorFeatures": 152,
 }
