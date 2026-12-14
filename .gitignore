@@ -19,5 +19,6 @@ tests/*
 !tests/test_custom_ssp_environment.py
 !tests/test_solver_step_config.py
 !tests/test_environment_density.py
+!tests/test_channel_axis_endpoint.py
 .tmp/
 scripts/

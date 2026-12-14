@@ -25,6 +25,7 @@ from .analyse_3d_tl_rd import handle as handle_analyse_3d_tl
 from .analyse_3d_tl_rd_dynamic import handle as handle_analyse_3d_tl_dynamic
 from .analyse_env_noise import handle as handle_environment_noise
 from .analyse_arctic_mixed_layer import handle as handle_arctic_mixed_layer
+from .analyse_channel_axis import handle as handle_channel_axis
 from .analyse_mesoscale_eddy import handle as handle_mesoscale_eddy
 from .analyse_ocean_front import handle as handle_ocean_front
 from .analyse_sound_layer import handle as handle_sound_layer
@@ -211,6 +212,7 @@ PORTAL_HANDLERS: dict[str, PortalHandler] = {
     "FetchTimeToList": handle_dataset_time_list,
     "AnalyseEnvironmentNoise": handle_environment_noise,
     "AnalyseArcticMixedLayer": handle_arctic_mixed_layer,
+    "AnalyseChannelAxis": handle_channel_axis,
     "AnalyseSoundLayer": handle_sound_layer,
     "AnalyseWaveguide": handle_waveguide,
     "GetWeatherForecast": handle_weather_forecast,

@@ -3608,6 +3608,7 @@ from backworker.api_endpoints.get_realtime_ais import create_router as _create_r
 from backworker.api_endpoints.analyse_forecast_environment_noise import create_router as _create_forecast_environment_noise_router
 from backworker.api_endpoints.analyse_regional_forecast_environment_noise import create_router as _create_regional_forecast_environment_noise_router
 from backworker.api_endpoints.get_seafloor_features import create_router as _create_seafloor_features_router
+from backworker.api_endpoints.analyse_channel_axis import create_router as _create_channel_axis_router
 from backworker.api_endpoints import local_fields as _local_fields
 
 @app.post("/", summary="当前前端统一门户接口")
@@ -3646,6 +3647,7 @@ app.include_router(_create_realtime_ais_router())
 app.include_router(_create_forecast_environment_noise_router())
 app.include_router(_create_regional_forecast_environment_noise_router())
 app.include_router(_create_seafloor_features_router())
+app.include_router(_create_channel_axis_router())
 app.include_router(_local_fields.router)
 
 
